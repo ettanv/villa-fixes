@@ -1,0 +1,455 @@
+diff --git a/volume-cartographer/core/src/GrowPatch.cpp b/volume-cartographer/core/src/GrowPatch.cpp
+index fd0f379e2..abcf1d89f 100644
+--- a/volume-cartographer/core/src/GrowPatch.cpp
++++ b/volume-cartographer/core/src/GrowPatch.cpp
+@@ -379,11 +379,88 @@ static bool sampled_at_growth_scale(const cv::Point& cell, int factor)
+     return cell.x % factor == 0 && cell.y % factor == 0;
+ }
+ 
++// The generation the resume import (tracer_body) gives a source vertex, or -1
++// when the import drops it: with rewind_gen set, a vertex without a generation
++// or newer than the rewind is not resumed; without it, both get start_gen.
++static int imported_resume_generation(int gen, bool rewound, int start_gen)
++{
++    if (gen != 0 && gen <= start_gen) return gen;
++    return rewound ? -1 : std::max(1, start_gen);
++}
++
++// The coarse grid samples source vertex (k * factor) as working vertex
++// (k + offset); up-sampling interpolates positions between those samples, which
++// flattens the resumed surface between them and drops a vertex whose coarse
++// cell is incomplete. A resumed vertex instead keeps its own position, moves by
++// the bilinear mean of its corners' solved displacements, and keeps the
++// generation the import gives it. It is not carried if the import drops it
++// (imported_resume_generation) or if the solve removed a corner the import kept.
++// A vertex the rewind dropped is cleared unless this run grew it again.
++static int carry_resumed_vertices(cv::Mat_<cv::Vec3f>& output, cv::Mat_<uint16_t>& generations,
++                                  const cv::Mat_<cv::Vec3f>& coarse, const cv::Mat_<cv::Vec3f>& source,
++                                  const cv::Mat_<uint16_t>& source_generations, bool rewound, int start_gen,
++                                  int factor, const cv::Point& offset)
++{
++    const cv::Rect coarse_bounds(cv::Point{}, coarse.size());
++    const cv::Rect source_bounds(cv::Point{}, source.size());
++    const cv::Rect output_bounds(cv::Point{}, output.size());
++    // As in the import, a surface without a generations channel is generation 1.
++    const auto imported = [&](const cv::Point& at) {
++        if (!vc::geometry::validSurfacePoint(source(at))) return -1;
++        return imported_resume_generation(source_generations.empty() ? 1 : int(source_generations(at)), rewound,
++                                          start_gen);
++    };
++    int carried = 0;
++    for (int sr = 0; sr < source.rows; ++sr)
++        for (int sc = 0; sc < source.cols; ++sc) {
++            const int gen = imported({sc, sr});
++            const cv::Point cell(sc + factor * offset.x, sr + factor * offset.y);
++            if (!output_bounds.contains(cell)) continue;
++            if (gen < 0) {
++                // The rewind dropped this vertex. Up-sampling may have filled its
++                // cell from surviving corners; only growth of this run may keep it.
++                const bool regrown = !generations.empty() && int(generations(cell)) > start_gen;
++                if (rewound && vc::geometry::validSurfacePoint(source(sr, sc)) &&
++                    vc::geometry::validSurfacePoint(output(cell)) && !regrown) {
++                    output(cell) = cv::Vec3f(-1, -1, -1);
++                    if (!generations.empty()) generations(cell) = 0;
++                }
++                continue;
++            }
++            const cv::Vec3f& point = source(sr, sc);
++            const int r0 = sr / factor, c0 = sc / factor;
++            const float fy = float(sr - r0 * factor) / factor, fx = float(sc - c0 * factor) / factor;
++            cv::Vec3f delta(0, 0, 0);
++            float weight = 0.f;
++            bool removed = false;
++            for (int dy = 0; dy < 2 && !removed; ++dy)
++                for (int dx = 0; dx < 2; ++dx) {
++                    const float w = (dy ? fy : 1.f - fy) * (dx ? fx : 1.f - fx);
++                    if (w <= 0.f) continue;
++                    const cv::Point source_corner((c0 + dx) * factor, (r0 + dy) * factor);
++                    const cv::Point corner(c0 + dx + offset.x, r0 + dy + offset.y);
++                    // A corner the import dropped was not removed by the solve.
++                    const bool had = source_bounds.contains(source_corner) && imported(source_corner) >= 0;
++                    const bool has = coarse_bounds.contains(corner) && vc::geometry::validSurfacePoint(coarse(corner));
++                    if (had && !has) { removed = true; break; }
++                    if (had) { delta += w * (coarse(corner) - source(source_corner)); weight += w; }
++                }
++            if (removed) continue;
++            // No corner of the cell was in the coarse grid, so the solve never
++            // saw this vertex: keep it where it is.
++            output(cell) = weight > 0.f ? cv::Vec3f(point + delta / weight) : point;
++            if (!generations.empty()) generations(cell) = uint16_t(gen);
++            ++carried;
++        }
++    return carried;
++}
++
+ static QuadSurface* finish_resume_surface(QuadSurface* working, const cv::Vec2f& scale, int factor,
+                                           const cv::Size& size, const cv::Point& offset,
+                                           const std::vector<GrowthExclusion>& input_exclusions,
+                                           bool corrected, const cv::Mat& repair_cells,
+-                                          const cv::Mat& working_repair_cells)
++                                          const cv::Mat& working_repair_cells,
++                                          QuadSurface* source = nullptr, bool rewound = false, int start_gen = 0)
+ {
+     auto exclusions = input_exclusions;
+     if (factor > 1 && !exclusions.empty()) {
+@@ -405,8 +482,17 @@ static QuadSurface* finish_resume_surface(QuadSurface* working, const cv::Vec2f&
+         }
+     }
+ 
++    const cv::Mat_<cv::Vec3f> coarse_points =
++        (factor > 1 && source) ? working->rawPoints().clone() : cv::Mat_<cv::Vec3f>();
+     auto* output = make_output_scale_surface(working, scale, factor, size);
+     auto& points = *output->rawPointsPtr();
++    if (!coarse_points.empty()) {
++        cv::Mat_<uint16_t> output_generations = output->channel("generations", SURF_CHANNEL_NORESIZE);
++        // Without NORESIZE the channel is on the source grid, as the import reads it.
++        carry_resumed_vertices(points, output_generations, coarse_points, source->rawPoints(),
++                               source->channel("generations"), rewound, start_gen, factor, offset);
++        output->invalidateCache();
++    }
+     const cv::Rect bounds(cv::Point{}, points.size());
+     cv::Mat_<uint8_t> mask(points.size());
+     std::transform(points.begin(), points.end(), mask.begin(),
+@@ -2401,6 +2487,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+     std::unique_ptr<QuadSurface> growth_scale_resume_surf;
+     cv::Mat growth_scale_allowed_mask;
+     const cv::Mat* effective_allowed_growth_mask = allowed_growth_mask;
++    QuadSurface* const source_resume_surf = resume_surf;
+     if (use_growth_scale) {
+         const cv::Size source_resume_size = resume_surf->rawPoints().size();
+         growth_scale_resume_surf = make_growth_scale_resume_surface(*resume_surf, growth_scale_factor);
+@@ -3006,7 +3093,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+             surf,
+             output_surface_scale,
+             use_growth_scale ? growth_scale_factor : 1,
+-            exact_output_size, {}, input_exclusions, corrected_resume, repaired_input_cells, inpaint_repairs);
++            exact_output_size, {}, input_exclusions, corrected_resume, repaired_input_cells, inpaint_repairs,
++            source_resume_surf, rewind_gen != -1, start_gen);
+         if (trace_data.ngv) {
+             // The fill is final: a read that fails while scoring its support
+             // cannot change it. Scoring withholds the flags then (not_scored, as
+@@ -3160,7 +3248,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+         const cv::Point offset(resume_pad_x - used_area_safe.x, resume_pad_y - used_area_safe.y);
+         return finish_resume_surface(surf, output_surface_scale, growth_scale_factor,
+                                      exact_growth_output_size_for_fill(surf), offset,
+-                                     input_exclusions, corrected_resume, repair_cells, working_repair_cells);
++                                     input_exclusions, corrected_resume, repair_cells, working_repair_cells,
++                                     source_resume_surf, rewind_gen != -1, start_gen);
+     };
+ 
+     cv::Vec3f vx = {1,0,0};
+diff --git a/volume-cartographer/core/test/CMakeLists.txt b/volume-cartographer/core/test/CMakeLists.txt
+index 1a337f6b7..2f168c20b 100644
+--- a/volume-cartographer/core/test/CMakeLists.txt
++++ b/volume-cartographer/core/test/CMakeLists.txt
+@@ -646,3 +646,4 @@ vc_add_test(NAME test_sheet_seed)
+ vc_add_test(NAME test_foldbridge_walk)
+ 
+ vc_add_test(NAME test_merger_sheet_lock LIBS doctest::doctest vc_tracer)
++vc_add_test(NAME test_growth_scale_resume_detail LIBS doctest::doctest vc_core vc_tracer vc_object_store::vc_object_geometry)
+diff --git a/volume-cartographer/core/test/test_growth_scale_resume_detail.cpp b/volume-cartographer/core/test/test_growth_scale_resume_detail.cpp
+new file mode 100644
+index 000000000..b8ac71369
+--- /dev/null
++++ b/volume-cartographer/core/test/test_growth_scale_resume_detail.cpp
+@@ -0,0 +1,300 @@
++// Resuming a surface with growth_scale >= 1 must hand back the vertices it was
++// given. The tracer grows on a grid coarsened by 2^growth_scale and scales the
++// result back up; vertices between the coarse lattice points used to be
++// re-interpolated from the coarse corners, which flattens any detail smaller
++// than one coarse cell and drops vertices whose coarse corner is missing.
++#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
++#include <doctest/doctest.h>
++
++#include <vc_reader/zarr.hpp>
++#include <vc_reader/zarr_write.hpp>
++#include <nlohmann/json.hpp>
++#include "vc/core/util/QuadSurface.hpp"
++#include "vc/tracer/Tracer.hpp"
++#include <vc_object_store/Uuid.hpp>
++#include <opencv2/core.hpp>
++
++#include <cmath>
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++namespace {
++
++struct TempDir {
++    fs::path path;
++    TempDir() : path(fs::temp_directory_path() / ("vc_growth_scale_resume_" + vc::objects::util::newUuid()))
++    {
++        fs::create_directories(path);
++    }
++    ~TempDir()
++    {
++        std::error_code ignored;
++        fs::remove_all(path, ignored);
++    }
++};
++
++// A curved 31x30 patch with 20-voxel spacing, detail shorter than a coarse
++// cell, a hole whose edge is off the coarse lattice, and a last row/column
++// that is not a multiple of the coarsening factor.
++cv::Mat_<cv::Vec3f> curvedPatch()
++{
++    cv::Mat_<cv::Vec3f> pts(31, 30, cv::Vec3f(-1.f, -1.f, -1.f));
++    for (int r = 0; r < pts.rows; ++r)
++        for (int c = 0; c < pts.cols; ++c) {
++            if (r >= 13 && r <= 16 && c >= 11 && c <= 13) continue;  // hole
++            const float x = 400.f + 20.f * c + 3.f * std::sin(1.9f * r);
++            const float y = 400.f + 20.f * r + 3.f * std::cos(1.7f * c);
++            const float z = 600.f + 9.f * std::sin(2.3f * c) + 7.f * std::cos(2.9f * r) + 0.02f * (c - 15) * (c - 15);
++            pts(r, c) = {x, y, z};
++        }
++    return pts;
++}
++
++}  // namespace
++
++TEST_CASE("growth_scale resume returns the resumed vertices unchanged")
++{
++    TempDir tmp;
++    const fs::path volumeRoot = tmp.path / "volume.zarr";
++    const vcr::zarr::CreateOptions opts{.shape = {2048, 2048, 2048}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true};
++    vcr::zarr::Writer::create(volumeRoot / "0", opts);
++    std::ofstream(volumeRoot / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", "growth-scale-resume"}, {"name", "growth-scale-resume"},
++                                                              {"format", "zarr"}, {"width", 2048}, {"height", 2048}, {"slices", 2048},
++                                                              {"voxelsize", 1.0}}.dump();
++    vcr::zarr::OpenOptions openOptions;
++    openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
++    auto volume = vcr::zarr::openPyramidLevel(volumeRoot.string(), 0, openOptions);
++
++    const cv::Mat_<cv::Vec3f> original = curvedPatch();
++    cv::Mat_<uint8_t> mask(original.size(), uint8_t(0));
++    cv::Mat_<uint16_t> generations(original.size(), uint16_t(0));
++    int sourceValid = 0;
++    for (int r = 0; r < original.rows; ++r)
++        for (int c = 0; c < original.cols; ++c)
++            if (vc::geometry::validSurfacePoint(original(r, c))) {
++                mask(r, c) = 255;
++                generations(r, c) = 1;
++                ++sourceValid;
++            }
++
++    for (const int level : {1, 2}) {
++        const fs::path dir = tmp.path / ("level" + std::to_string(level));
++        {
++            QuadSurface surf(original, cv::Vec2f(0.05f, 0.05f));
++            surf.setChannel("mask", mask);
++            surf.setChannel("generations", generations);
++            surf.save(dir, true);
++        }
++        auto source = load_quad_from_tifxyz(dir);
++        const nlohmann::json params{{"generations", 1}, {"growth_scale", level}, {"resume_opt", "skip"},
++                                    {"thread_limit", 1}, {"min_area_cm", 0}, {"disable_grid_expansion", true}};
++        std::unique_ptr<QuadSurface> result(tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, source.get()));
++        REQUIRE(result);
++
++        std::vector<int> offset{0, 0};
++        if (result->meta.contains("grid_offset"))
++            offset = result->meta.at("grid_offset").get<std::vector<int>>();
++        const auto& out = *std::as_const(*result).rawPointsPtr();
++
++        int kept = 0, moved = 0;
++        double worst = 0.0;
++        for (int r = 0; r < original.rows; ++r)
++            for (int c = 0; c < original.cols; ++c) {
++                if (!vc::geometry::validSurfacePoint(original(r, c))) continue;
++                const int orow = r + offset[1], ocol = c + offset[0];
++                if (orow < 0 || ocol < 0 || orow >= out.rows || ocol >= out.cols) continue;
++                if (!vc::geometry::validSurfacePoint(out(orow, ocol))) continue;
++                ++kept;
++                const double d = cv::norm(out(orow, ocol) - original(r, c));
++                worst = std::max(worst, d);
++                if (d > 1e-3) ++moved;
++            }
++        MESSAGE("growth_scale " << level << ": kept " << kept << "/" << sourceValid
++                << ", moved " << moved << ", max displacement " << worst << " voxels");
++        CHECK(kept == sourceValid);
++        CHECK(moved == 0);
++    }
++}
++
++TEST_CASE("growth_scale resume does not bring back vertices rewound away")
++{
++    TempDir tmp;
++    const fs::path volumeRoot = tmp.path / "volume.zarr";
++    const vcr::zarr::CreateOptions opts{.shape = {2048, 2048, 2048}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true};
++    vcr::zarr::Writer::create(volumeRoot / "0", opts);
++    std::ofstream(volumeRoot / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", "growth-scale-rewind"}, {"name", "growth-scale-rewind"},
++                                                              {"format", "zarr"}, {"width", 2048}, {"height", 2048}, {"slices", 2048},
++                                                              {"voxelsize", 1.0}}.dump();
++    vcr::zarr::OpenOptions openOptions;
++    openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
++    auto volume = vcr::zarr::openPyramidLevel(volumeRoot.string(), 0, openOptions);
++
++    // Rows from 19 on were added by a second generation; rewinding to
++    // generation 1 must remove them, including the rows between coarse rows.
++    const cv::Mat_<cv::Vec3f> original = curvedPatch();
++    cv::Mat_<uint8_t> mask(original.size(), uint8_t(0));
++    cv::Mat_<uint16_t> generations(original.size(), uint16_t(0));
++    int keptGeneration = 0;
++    for (int r = 0; r < original.rows; ++r)
++        for (int c = 0; c < original.cols; ++c)
++            if (vc::geometry::validSurfacePoint(original(r, c))) {
++                mask(r, c) = 255;
++                generations(r, c) = r >= 19 ? 2 : 1;
++                keptGeneration += r < 19;
++            }
++
++    for (const int level : {1, 2}) {
++        const fs::path dir = tmp.path / ("level" + std::to_string(level));
++        {
++            QuadSurface surf(original, cv::Vec2f(0.05f, 0.05f));
++            surf.setChannel("mask", mask);
++            surf.setChannel("generations", generations);
++            surf.save(dir, true);
++        }
++        auto source = load_quad_from_tifxyz(dir);
++        const nlohmann::json params{{"generations", 1}, {"growth_scale", level}, {"resume_opt", "skip"}, {"rewind_gen", 1},
++                                    {"thread_limit", 1}, {"min_area_cm", 0}, {"disable_grid_expansion", true}};
++        std::unique_ptr<QuadSurface> result(tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, source.get()));
++        REQUIRE(result);
++        std::vector<int> offset{0, 0};
++        if (result->meta.contains("grid_offset"))
++            offset = result->meta.at("grid_offset").get<std::vector<int>>();
++        const auto& out = *std::as_const(*result).rawPointsPtr();
++        int kept = 0, resurrected = 0;
++        for (int r = 0; r < original.rows; ++r)
++            for (int c = 0; c < original.cols; ++c) {
++                if (!vc::geometry::validSurfacePoint(original(r, c))) continue;
++                const int orow = r + offset[1], ocol = c + offset[0];
++                const bool present = orow >= 0 && ocol >= 0 && orow < out.rows && ocol < out.cols &&
++                                     vc::geometry::validSurfacePoint(out(orow, ocol));
++                if (r >= 19) resurrected += present;
++                else kept += present && cv::norm(out(orow, ocol) - original(r, c)) <= 1e-3;
++            }
++        MESSAGE("growth_scale " << level << " rewind: kept " << kept << "/" << keptGeneration
++                << ", rewound vertices present " << resurrected);
++        CHECK(resurrected == 0);
++        CHECK(kept == keptGeneration);
++    }
++}
++
++namespace {
++
++struct ResumeRun {
++    std::unique_ptr<QuadSurface> result;
++    std::vector<int> offset{0, 0};
++};
++
++// Saves `original` with `generations` (if given) and resumes it once at `level`.
++ResumeRun resumeOnce(const fs::path& dir, vcr::Array& volume, const cv::Mat_<cv::Vec3f>& original,
++                     const cv::Mat_<uint16_t>& generations, int level, int rewind)
++{
++    cv::Mat_<uint8_t> mask(original.size(), uint8_t(0));
++    for (int r = 0; r < original.rows; ++r)
++        for (int c = 0; c < original.cols; ++c)
++            if (vc::geometry::validSurfacePoint(original(r, c))) mask(r, c) = 255;
++    {
++        QuadSurface surf(original, cv::Vec2f(0.05f, 0.05f));
++        surf.setChannel("mask", mask);
++        if (!generations.empty()) surf.setChannel("generations", generations);
++        surf.save(dir, true);
++    }
++    auto source = load_quad_from_tifxyz(dir);
++    nlohmann::json params{{"generations", 1}, {"growth_scale", level}, {"resume_opt", "skip"},
++                          {"thread_limit", 1}, {"min_area_cm", 0}, {"disable_grid_expansion", true}};
++    if (rewind >= 0) params["rewind_gen"] = rewind;
++    ResumeRun run;
++    run.result.reset(tracer(volume, 1.f, {64, 64, 64}, params, 1.f, source.get()));
++    if (run.result && run.result->meta.contains("grid_offset"))
++        run.offset = run.result->meta.at("grid_offset").get<std::vector<int>>();
++    return run;
++}
++
++}  // namespace
++
++TEST_CASE("growth_scale resume with rewind_gen drops generation-0 vertices like the import does")
++{
++    TempDir tmp;
++    const fs::path volumeRoot = tmp.path / "volume.zarr";
++    const vcr::zarr::CreateOptions opts{.shape = {2048, 2048, 2048}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true};
++    vcr::zarr::Writer::create(volumeRoot / "0", opts);
++    std::ofstream(volumeRoot / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", "growth-scale-gen0"}, {"name", "growth-scale-gen0"},
++                                                              {"format", "zarr"}, {"width", 2048}, {"height", 2048}, {"slices", 2048},
++                                                              {"voxelsize", 1.0}}.dump();
++    vcr::zarr::OpenOptions openOptions;
++    openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
++    auto volume = vcr::zarr::openPyramidLevel(volumeRoot.string(), 0, openOptions);
++
++    // With rewind_gen set, the import skips valid vertices whose generation is 0
++    // (rows 25+ and one interior vertex) as well as those newer than the rewind (rows 19-24).
++    const cv::Mat_<cv::Vec3f> original = curvedPatch();
++    cv::Mat_<uint16_t> generations(original.size(), uint16_t(0));
++    for (int r = 0; r < original.rows; ++r)
++        for (int c = 0; c < original.cols; ++c)
++            if (vc::geometry::validSurfacePoint(original(r, c))) generations(r, c) = r < 19 ? 1 : (r < 25 ? 2 : 0);
++    // One generation-0 vertex inside the kept rows, between coarse samples.
++    REQUIRE(vc::geometry::validSurfacePoint(original(5, 5)));
++    generations(5, 5) = 0;
++    for (const int level : {1, 2}) {
++        auto run = resumeOnce(tmp.path / ("level" + std::to_string(level)), *volume.array, original, generations, level, 1);
++        REQUIRE(run.result);
++        const auto& out = *std::as_const(*run.result).rawPointsPtr();
++        int zeroBack = 0, newerBack = 0;
++        for (int r = 0; r < original.rows; ++r)
++            for (int c = 0; c < original.cols; ++c) {
++                if (!vc::geometry::validSurfacePoint(original(r, c)) || generations(r, c) == 1) continue;
++                const int orow = r + run.offset[1], ocol = c + run.offset[0];
++                const bool present = orow >= 0 && ocol >= 0 && orow < out.rows && ocol < out.cols &&
++                                     vc::geometry::validSurfacePoint(out(orow, ocol));
++                (generations(r, c) == 0 ? zeroBack : newerBack) += present;
++            }
++        MESSAGE("growth_scale " << level << " rewind: generation-0 vertices present " << zeroBack
++                << ", newer vertices present " << newerBack);
++        CHECK(zeroBack == 0);
++        CHECK(newerBack == 0);
++    }
++}
++
++TEST_CASE("growth_scale resume keeps each resumed vertex's own generation")
++{
++    TempDir tmp;
++    const fs::path volumeRoot = tmp.path / "volume.zarr";
++    const vcr::zarr::CreateOptions opts{.shape = {2048, 2048, 2048}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true};
++    vcr::zarr::Writer::create(volumeRoot / "0", opts);
++    std::ofstream(volumeRoot / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", "growth-scale-gens"}, {"name", "growth-scale-gens"},
++                                                              {"format", "zarr"}, {"width", 2048}, {"height", 2048}, {"slices", 2048},
++                                                              {"voxelsize", 1.0}}.dump();
++    vcr::zarr::OpenOptions openOptions;
++    openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
++    auto volume = vcr::zarr::openPyramidLevel(volumeRoot.string(), 0, openOptions);
++
++    // Generations change every few rows and columns, off the coarse lattice.
++    const cv::Mat_<cv::Vec3f> original = curvedPatch();
++    cv::Mat_<uint16_t> generations(original.size(), uint16_t(0));
++    for (int r = 0; r < original.rows; ++r)
++        for (int c = 0; c < original.cols; ++c)
++            if (vc::geometry::validSurfacePoint(original(r, c))) generations(r, c) = uint16_t(1 + (r / 3 + c / 5) % 4);
++    for (const int level : {1, 2}) {
++        auto run = resumeOnce(tmp.path / ("level" + std::to_string(level)), *volume.array, original, generations, level, -1);
++        REQUIRE(run.result);
++        const auto& out = *std::as_const(*run.result).rawPointsPtr();
++        const cv::Mat_<uint16_t> outGen = run.result->channel("generations", SURF_CHANNEL_NORESIZE);
++        REQUIRE(outGen.size() == out.size());
++        int checked = 0, wrong = 0;
++        for (int r = 0; r < original.rows; ++r)
++            for (int c = 0; c < original.cols; ++c) {
++                if (!vc::geometry::validSurfacePoint(original(r, c))) continue;
++                const int orow = r + run.offset[1], ocol = c + run.offset[0];
++                if (orow < 0 || ocol < 0 || orow >= out.rows || ocol >= out.cols) continue;
++                if (!vc::geometry::validSurfacePoint(out(orow, ocol))) continue;
++                ++checked;
++                wrong += outGen(orow, ocol) != generations(r, c);
++            }
++        MESSAGE("growth_scale " << level << ": " << wrong << " of " << checked << " resumed vertices changed generation");
++        CHECK(checked > 0);
++        CHECK(wrong == 0);
++    }
++}

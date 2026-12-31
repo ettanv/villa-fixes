@@ -1,0 +1,582 @@
+diff --git a/volume-cartographer/core/src/GrowPatch.cpp b/volume-cartographer/core/src/GrowPatch.cpp
+index fd0f379e2..3c1ec81db 100644
+--- a/volume-cartographer/core/src/GrowPatch.cpp
++++ b/volume-cartographer/core/src/GrowPatch.cpp
+@@ -2387,6 +2387,24 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+     // Read the visible frontier before resampling or loading correction support.
+     const int start_gen = resume_surf ? (rewind_gen == -1 ? visible_resume_generation(*resume_surf) : rewind_gen) : 0;
+     const bool relative_growth = resume_surf && params.contains("grow_steps");
++    // Imported vertices are never removed by the bounds trim. Mark each input
++    // cell that the resume imports, by the import's own rule (valid XYZ; with
++    // rewind_gen, generation 1..rewind_gen), before any resampling.
++    const bool bounds_given = params.contains("z_min") || params.contains("z_max") || params.contains("y_min") ||
++                              params.contains("y_max") || params.contains("x_min") || params.contains("x_max");
++    cv::Mat_<uint8_t> input_source_valid;
++    if (resume_surf && bounds_given) {
++        const auto& src = resume_surf->rawPoints();
++        const cv::Mat src_gen = resume_surf->channel("generations", SURF_CHANNEL_NORESIZE);
++        const bool have_gen = src_gen.type() == CV_16UC1 && src_gen.size() == src.size();
++        input_source_valid = cv::Mat_<uint8_t>(src.size(), uint8_t(0));
++        for (int r = 0; r < src.rows; ++r)
++            for (int c = 0; c < src.cols; ++c) {
++                if (src(r, c)[0] == -1.f) continue;
++                const int g = have_gen ? src_gen.at<uint16_t>(r, c) : 1;
++                input_source_valid(r, c) = rewind_gen == -1 || (g >= 1 && g <= rewind_gen);
++            }
++    }
+     cv::Mat repair_cells;
+     cv::Mat working_repair_cells;
+     if (resume_surf && params.value("repair_selected_exclusions", false)) {
+@@ -2682,6 +2700,80 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+     loss_settings.y_max = params.value("y_max", std::numeric_limits<int>::max());
+     loss_settings.x_min = params.value("x_min", -1);
+     loss_settings.x_max = params.value("x_max", std::numeric_limits<int>::max());
++    // The candidate check below tests the mean of a candidate's neighbours; the
++    // solve can then move the candidate past a bound. With bounds set, a candidate
++    // whose solved position is outside them is rejected like a sheet-lock reject.
++    const bool coordinate_bounds = loss_settings.z_min != -1 || loss_settings.y_min != -1 || loss_settings.x_min != -1 ||
++                                   loss_settings.z_max != std::numeric_limits<int>::max() ||
++                                   loss_settings.y_max != std::numeric_limits<int>::max() ||
++                                   loss_settings.x_max != std::numeric_limits<int>::max();
++    // bounds_margin (voxels, default 0 = strict; opt-in, e.g. 40): admission and the solve use
++    // the bounds widened by this margin on every side that has a bound, so growth
++    // can pass through the limit and come back; at the end every vertex created in
++    // this run outside the strict bounds is removed. Vertices of a resumed surface
++    // are never removed.
++    // The margin is clamped to 0..1e6. A lower bound is never widened below 0
++    // (-1 means "no bound") and an upper bound never reaches INT_MAX. ROI-only
++    // inpainting grows nothing, so it keeps the strict bounds.
++    int bounds_margin = 0;
++    if (params.contains("bounds_margin")) {
++        const auto& jm = params.at("bounds_margin");
++        if (!jm.is_number()) throw std::invalid_argument("bounds_margin must be a number");
++        bounds_margin = static_cast<int>(std::clamp(jm.get<double>(), 0.0, 1e6));
++    }
++    if (params.value("inpaint", false)) bounds_margin = 0;
++    const LossSettings strict_bounds = loss_settings;
++    if (coordinate_bounds && bounds_margin > 0) {
++        for (int* lo : {&loss_settings.z_min, &loss_settings.y_min, &loss_settings.x_min})
++            if (*lo > 0) *lo = static_cast<int>(std::max<int64_t>(0, int64_t(*lo) - bounds_margin));
++        for (int* hi : {&loss_settings.z_max, &loss_settings.y_max, &loss_settings.x_max})
++            if (*hi != std::numeric_limits<int>::max())
++                *hi = static_cast<int>(std::min<int64_t>(std::numeric_limits<int>::max() - 1, int64_t(*hi) + bounds_margin));
++    }
++    const auto outside_bounds = [&](const cv::Vec3d& q) {
++        return q[2] < loss_settings.z_min || q[2] > loss_settings.z_max || q[1] < loss_settings.y_min ||
++               q[1] > loss_settings.y_max || q[0] < loss_settings.x_min || q[0] > loss_settings.x_max;
++    };
++    const auto outside_strict_bounds = [&](const cv::Vec3d& q) {
++        return q[2] < strict_bounds.z_min || q[2] > strict_bounds.z_max || q[1] < strict_bounds.y_min ||
++               q[1] > strict_bounds.y_max || q[0] < strict_bounds.x_min || q[0] > strict_bounds.x_max;
++    };
++    // Removes from an output surface every vertex outside the strict bounds that
++    // was not imported (output cell = input cell + input_offset). Used for
++    // snapshots, the final surface and ROI inpainting, after any upsampling.
++    // Area meta is recomputed only when something was removed.
++    const auto trim_output_surface = [&](QuadSurface* out, const cv::Point& input_offset) -> uint64_t {
++        if (!coordinate_bounds || !out) return 0;
++        auto& pts = *out->rawPointsPtr();
++        cv::Mat gen_ch = out->channel("generations", SURF_CHANNEL_NORESIZE);
++        cv::Mat mask_ch = out->channel("mask", SURF_CHANNEL_NORESIZE);
++        uint64_t removed = 0;
++        for (int r = 0; r < pts.rows; ++r)
++            for (int c = 0; c < pts.cols; ++c) {
++                cv::Vec3f& q = pts(r, c);
++                if (!vc::geometry::validSurfacePoint(q) || !outside_strict_bounds(cv::Vec3d(q))) continue;
++                const int ir = r - input_offset.y, ic = c - input_offset.x;
++                if (!input_source_valid.empty() && ir >= 0 && ic >= 0 && ir < input_source_valid.rows &&
++                    ic < input_source_valid.cols && input_source_valid(ir, ic))
++                    continue;
++                if (trace_data.seed_anchor.matches(cv::Vec3d(q).val)) continue;
++                q = cv::Vec3f(-1, -1, -1);
++                if (gen_ch.type() == CV_16UC1 && gen_ch.size() == pts.size()) gen_ch.at<uint16_t>(r, c) = 0;
++                if (mask_ch.type() == CV_8UC1 && mask_ch.size() == pts.size()) mask_ch.at<uint8_t>(r, c) = 0;
++                ++removed;
++            }
++        if (removed) {
++            if (!gen_ch.empty()) out->setChannel("generations", gen_ch);
++            if (!mask_ch.empty()) out->setChannel("mask", mask_ch);
++            const auto& cp = *std::as_const(*out).rawPointsPtr();
++            const double area = vc::geometry::surfaceGridArea(cp.rows, cp.cols,
++                [&](int64_t r, int64_t c) -> const cv::Vec3f& { return cp(int(r), int(c)); },
++                [&](int64_t r, int64_t c) { return vc::geometry::validSurfacePoint(cp(int(r), int(c))); });
++            vc::surface::storeAreaMeta(out->meta, area, static_cast<double>(voxelsize));
++        }
++        return removed;
++    };
++    std::atomic<uint64_t> rejected_outside_bounds{0};
+     const int warmup_until_gen = start_gen + loss_settings.merger_lock.warmup_gens;
+     LossSettings warmup_loss_settings = loss_settings;
+     warmup_loss_settings.merger_lock.enable = false;
+@@ -3007,6 +3099,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+             output_surface_scale,
+             use_growth_scale ? growth_scale_factor : 1,
+             exact_output_size, {}, input_exclusions, corrected_resume, repaired_input_cells, inpaint_repairs);
++        if (const uint64_t removed = trim_output_surface(output, {}))
++            std::cout << "removed " << removed << " new vertices outside x/y/z_min..x/y/z_max" << std::endl;
+         if (trace_data.ngv) {
+             // The fill is final: a read that fails while scoring its support
+             // cannot change it. Scoring withholds the flags then (not_scored, as
+@@ -3155,12 +3249,17 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+             surf->meta["grid_offset"] = std::move(off_arr);
+         }
+ 
+-        if (!resume_surf) return surf;
++        if (!resume_surf) {
++            trim_output_surface(surf, {});
++            return surf;
++        }
+ 
+         const cv::Point offset(resume_pad_x - used_area_safe.x, resume_pad_y - used_area_safe.y);
+-        return finish_resume_surface(surf, output_surface_scale, growth_scale_factor,
+-                                     exact_growth_output_size_for_fill(surf), offset,
+-                                     input_exclusions, corrected_resume, repair_cells, working_repair_cells);
++        QuadSurface* out = finish_resume_surface(surf, output_surface_scale, growth_scale_factor,
++                                                 exact_growth_output_size_for_fill(surf), offset,
++                                                 input_exclusions, corrected_resume, repair_cells, working_repair_cells);
++        trim_output_surface(out, growth_scale_factor * offset);
++        return out;
+     };
+ 
+     cv::Vec3f vx = {1,0,0};
+@@ -3533,6 +3632,14 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+     };
+     log_seed_anchor("before-initial-optimization");
+     int succ_start = succ;
++    // Vertices present before this run (resume); the final bounds trim keeps them.
++    cv::Mat_<uint8_t> preexisting_vertices;
++    if (resume_surf && coordinate_bounds) {
++        preexisting_vertices = cv::Mat_<uint8_t>(trace_params.dpoints.size(), uint8_t(0));
++        for (int r = 0; r < trace_params.dpoints.rows; ++r)
++            for (int c = 0; c < trace_params.dpoints.cols; ++c)
++                preexisting_vertices(r, c) = trace_params.dpoints(r, c)[0] != -1;
++    }
+ 
+     // Solve the initial optimisation problem, just placing the first four vertices around the seed
+     ceres::Solver::Summary big_summary;
+@@ -4028,7 +4135,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+ 
+                     const bool use_ml = gen_loss.merger_lock.enable;
+                     // Snapshot local patch around p so a rejected candidate leaves neighbors untouched
+-                    const int snap_r = use_ml ? std::max(local_opt_r, 2) : 0;
++                    const bool snapshot = use_ml || coordinate_bounds;
++                    const int snap_r = snapshot ? std::max(local_opt_r, 2) : 0;
+                     const int snap_y0 = std::max(0, p[0] - snap_r);
+                     const int snap_y1 = std::min(trace_params.dpoints.rows - 1, p[0] + snap_r);
+                     const int snap_x0 = std::max(0, p[1] - snap_r);
+@@ -4036,7 +4144,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+                     cv::Rect snap_rect(snap_x0, snap_y0, snap_x1 - snap_x0 + 1, snap_y1 - snap_y0 + 1);
+                     cv::Mat_<cv::Vec3d> saved_dpoints;
+                     cv::Mat_<uint8_t> saved_state;
+-                    if (use_ml) {
++                    if (snapshot) {
+                         saved_dpoints.create(snap_rect.height, snap_rect.width);
+                         saved_state.create(snap_rect.height, snap_rect.width);
+                         for (int sy = snap_y0; sy <= snap_y1; ++sy) {
+@@ -4212,6 +4320,23 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+                         }
+                     }
+ 
++                    if (coordinate_bounds && outside_bounds(trace_params.dpoints(p))) {
++                        for (int sy = snap_y0; sy <= snap_y1; ++sy) {
++                            const int dy = sy - p[0];
++                            for (int sx = snap_x0; sx <= snap_x1; ++sx) {
++                                const int dx = sx - p[1];
++                                if (dy * dy + dx * dx <= snap_r * snap_r) {
++                                    trace_params.dpoints(sy, sx) = saved_dpoints(sy - snap_y0, sx - snap_x0);
++                                    trace_params.state(sy, sx) = saved_state(sy - snap_y0, sx - snap_x0);
++                                }
++                            }
++                        }
++                        trace_params.state(p) = 0;
++                        trace_params.dpoints(p) = cv::Vec3d(-1.0, -1.0, -1.0);
++                        rejected_outside_bounds.fetch_add(1, std::memory_order_relaxed);
++                        continue;
++                    }
++
+                     generations(p) = generation;
+ 
+                     #pragma omp critical
+@@ -4331,6 +4456,22 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+         stop_reason = "fringe_empty";
+ 
+     checkDirectionReads();
++    uint64_t trimmed_outside_bounds = 0;
++    if (coordinate_bounds) {
++        for (int r = 0; r < trace_params.dpoints.rows; ++r)
++            for (int c = 0; c < trace_params.dpoints.cols; ++c) {
++                cv::Vec3d& q = trace_params.dpoints(r, c);
++                // A fixed seed anchor is the caller's own vertex and is kept.
++                if (q[0] == -1 || !outside_strict_bounds(q) ||
++                    (!preexisting_vertices.empty() && preexisting_vertices(r, c)) ||
++                    trace_data.seed_anchor.matches(&q[0]))
++                    continue;
++                q = cv::Vec3d(-1, -1, -1);
++                trace_params.state(r, c) = 0;
++                generations(r, c) = 0;
++                ++trimmed_outside_bounds;
++            }
++    }
+     QuadSurface* surf = create_surface_from_state();
+     timer.reset();
+ 
+@@ -4351,6 +4492,12 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+                   << " rejected_normal_jump=" << ml_rejected_normal_jump.load()
+                   << " rejected_ct_gap=" << ml_rejected_ct_gap.load() << std::endl;
+     }
++    if (rejected_outside_bounds.load())
++        std::cout << "rejected " << rejected_outside_bounds.load()
++                  << " candidates solved outside x/y/z_min..x/y/z_max" << std::endl;
++    if (trimmed_outside_bounds)
++        std::cout << "removed " << trimmed_outside_bounds << " new vertices outside x/y/z_min..x/y/z_max (bounds_margin "
++                  << bounds_margin << ")" << std::endl;
+ 
+     return surf;
+ }
+diff --git a/volume-cartographer/core/test/CMakeLists.txt b/volume-cartographer/core/test/CMakeLists.txt
+index 1a337f6b7..dcff51498 100644
+--- a/volume-cartographer/core/test/CMakeLists.txt
++++ b/volume-cartographer/core/test/CMakeLists.txt
+@@ -596,6 +596,8 @@ vc_add_test(NAME test_growpatch_direction_field
+     LIBS doctest::doctest vc_tracer Qt6::Core
+     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
+ 
++vc_add_test(NAME test_growpatch_coordinate_bounds LIBS doctest::doctest vc_tracer)
++
+ vc_add_test(NAME test_growth_helpers
+     LIBS doctest::doctest vc_tracer
+     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
+diff --git a/volume-cartographer/core/test/test_growpatch_coordinate_bounds.cpp b/volume-cartographer/core/test/test_growpatch_coordinate_bounds.cpp
+new file mode 100644
+index 000000000..cb3f5895d
+--- /dev/null
++++ b/volume-cartographer/core/test/test_growpatch_coordinate_bounds.cpp
+@@ -0,0 +1,316 @@
++// GrowPatch's x/y/z_min and x/y/z_max are limits on the traced surface. The
++// candidate check tests the mean of a candidate's neighbours; the solve could
++// then move an accepted vertex past the limit. On a tilted sheet every step
++// toward a z limit climbs, so the last accepted row lands past it.
++// bounds_margin (default 0; every run below sets it, 40 unless stated) widens
++// the limits used while growing; vertices
++// created outside the strict limits are removed when the trace ends.
++
++#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
++#include <doctest/doctest.h>
++
++#include "vc/tracer/Tracer.hpp"
++#include "vc/core/types/Volume.hpp"
++#include "vc/core/util/CudaSampling.hpp"
++#include "vc/core/util/GridStore.hpp"
++#include "vc/core/util/NormalGridVolume.hpp"
++#include "vc/core/util/QuadSurface.hpp"
++#include "vc_reader/array.hpp"
++#include "vc_reader/zarr.hpp"
++
++#include <nlohmann/json.hpp>
++
++#ifdef _OPENMP
++#include <omp.h>
++#endif
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <limits>
++#include <fstream>
++#include <memory>
++#include <random>
++#include <string>
++#include <system_error>
++#include <tuple>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++namespace {
++
++constexpr double kPi = 3.14159265358979323846;
++
++void set_env_var(const char* name, const char* value)
++{
++#ifdef _WIN32
++    _putenv_s(name, value);
++#else
++    setenv(name, value, 1);
++#endif
++}
++
++struct OmpThreadGuard {
++    int prev = 0;
++    explicit OmpThreadGuard(int num_threads)
++    {
++#ifdef _OPENMP
++        prev = omp_get_max_threads();
++        omp_set_num_threads(num_threads);
++#else
++        (void)num_threads;
++#endif
++    }
++    ~OmpThreadGuard()
++    {
++#ifdef _OPENMP
++        if (prev > 0) {
++            omp_set_num_threads(prev);
++        }
++#endif
++    }
++};
++
++struct TempDirGuard {
++    fs::path path;
++    explicit TempDirGuard(const std::string& prefix)
++    {
++        std::mt19937_64 rng(std::random_device{}());
++        path = fs::temp_directory_path() / (prefix + "_" + std::to_string(rng()));
++        fs::create_directories(path);
++    }
++    ~TempDirGuard()
++    {
++        std::error_code ec;
++        fs::remove_all(path, ec);
++    }
++};
++
++std::string pad6_grid(int v)
++{
++    char b[16];
++    std::snprintf(b, sizeof(b), "%06d.grid", v);
++    return std::string(b);
++}
++
++void write_uint8_zarr(const fs::path& zarr_dir, int nz, int ny, int nx, const std::vector<uint8_t>& buf)
++{
++    fs::create_directories(zarr_dir / "0/0/0");
++    {
++        std::ofstream f(zarr_dir / ".zgroup");
++        f << R"({"zarr_format": 2})";
++    }
++    {
++        std::ofstream f(zarr_dir / ".zattrs");
++        f << R"({"multiscales":[{"datasets":[{"path":"0"}]}]})";
++    }
++    {
++        nlohmann::json za = {
++            {"zarr_format", 2},
++            {"shape", {nz, ny, nx}},
++            {"chunks", {nz, ny, nx}},
++            {"dtype", "|u1"},
++            {"compressor", nullptr},
++            {"fill_value", 0},
++            {"order", "C"},
++            {"filters", nullptr},
++            {"dimension_separator", "/"}
++        };
++        std::ofstream f(zarr_dir / "0/.zarray");
++        f << za.dump(2);
++    }
++    std::ofstream f(zarr_dir / "0/0/0/0", std::ios::binary);
++    f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
++}
++
++void write_ng_metadata(const fs::path& ng_dir, int nz, int ny, int nx, double spiral_step)
++{
++    nlohmann::json meta = {
++        {"format", "normal_grids"},
++        {"sparse-volume", 1},
++        {"grid-step", 32},
++        {"spiral-step", spiral_step},
++        {"output-spiral-step", spiral_step},
++        {"volume_shape", {nz, ny, nx}},
++        {"levels", {0}}
++    };
++    std::ofstream f(ng_dir / "metadata.json");
++    f << meta.dump(2);
++}
++
++double tilted_sheet_z(double x)
++{
++    return 96.0 + (x - 128.0) * std::tan(35.0 * kPi / 180.0);
++}
++
++void write_tilted_sheet_dataset(const fs::path& zarr_dir, const fs::path& ng_dir, int nz, int ny, int nx)
++{
++    const double cos_tilt = std::cos(35.0 * kPi / 180.0);
++    const double tan_tilt = std::tan(35.0 * kPi / 180.0);
++    std::vector<uint8_t> buf(static_cast<size_t>(nz) * ny * nx, 35);
++    for (int z = 0; z < nz; ++z) {
++        for (int y = 0; y < ny; ++y) {
++            for (int x = 0; x < nx; ++x) {
++                double d_perp = std::abs(double(z) - tilted_sheet_z(double(x))) * cos_tilt;
++                double val = 35.0;
++                if (d_perp < 2.2) {
++                    val = std::max(val, 155.0 - 30.0 * d_perp);
++                }
++                buf[(static_cast<size_t>(z) * ny + y) * nx + x] =
++                    static_cast<uint8_t>(std::clamp(val, 0.0, 255.0));
++            }
++        }
++    }
++    write_uint8_zarr(zarr_dir, nz, ny, nx, buf);
++
++    fs::create_directories(ng_dir / "xy");
++    fs::create_directories(ng_dir / "xz");
++    fs::create_directories(ng_dir / "yz");
++    write_ng_metadata(ng_dir, nz, ny, nx, 12.0);
++
++    // XZ slices: tilted line z(x)
++    std::vector<cv::Point> xz_line;
++    for (int x = 12; x <= nx - 12; x += 10) {
++        int z = int(std::round(tilted_sheet_z(double(x))));
++        if (z >= 4 && z < nz - 4) {
++            xz_line.emplace_back(x, z);
++        }
++    }
++    for (int y = 0; y < ny; ++y) {
++        vc::core::util::GridStore gs(cv::Rect(0, 0, nx, nz), 32);
++        if (xz_line.size() >= 2) gs.add(xz_line);
++        gs.save((ng_dir / "xz" / pad6_grid(y)).string(), {.verify_reload = false});
++    }
++
++    // YZ slices: horizontal line at z_true(x)
++    for (int x = 0; x < nx; ++x) {
++        vc::core::util::GridStore gs(cv::Rect(0, 0, ny, nz), 32);
++        int z = int(std::round(tilted_sheet_z(double(x))));
++        if (z >= 4 && z < nz - 4) {
++            std::vector<cv::Point> py;
++            for (int y = 12; y <= ny - 12; y += 12) {
++                py.emplace_back(y, z);
++            }
++            if (py.size() >= 2) gs.add(py);
++        }
++        gs.save((ng_dir / "yz" / pad6_grid(x)).string(), {.verify_reload = false});
++    }
++
++    // XY slices: vertical line at x_at_z
++    for (int z = 0; z < nz; ++z) {
++        vc::core::util::GridStore gs(cv::Rect(0, 0, nx, ny), 32);
++        int x_at_z = int(std::round(128.0 + (double(z) - 96.0) / tan_tilt));
++        if (x_at_z >= 12 && x_at_z <= nx - 12) {
++            std::vector<cv::Point> px;
++            for (int y = 12; y <= ny - 12; y += 12) {
++                px.emplace_back(x_at_z, y);
++            }
++            if (px.size() >= 2) gs.add(px);
++        }
++        gs.save((ng_dir / "xy" / pad6_grid(z)).string(), {.verify_reload = false});
++    }
++}
++
++struct Extent {
++    int valid = 0;
++    double zmin = 1e9, zmax = -1e9, xmax = -1e9;
++};
++
++Extent extent(const QuadSurface* surf)
++{
++    Extent e;
++    const auto& pts = *std::as_const(*surf).rawPointsPtr();
++    for (int r = 0; r < pts.rows; ++r)
++        for (int c = 0; c < pts.cols; ++c) {
++            const cv::Vec3f& p = pts(r, c);
++            if (p[0] == -1.f) continue;
++            ++e.valid;
++            e.zmin = std::min(e.zmin, double(p[2]));
++            e.zmax = std::max(e.zmax, double(p[2]));
++            e.xmax = std::max(e.xmax, double(p[0]));
++        }
++    return e;
++}
++
++}  // namespace
++
++TEST_CASE("GrowPatch seed growth keeps every vertex inside z_min/z_max and x_max")
++{
++    OmpThreadGuard omp_guard(1);
++    set_env_var("VC_GROWPATCH_RNG_SEED", "42");
++    TempDirGuard tmp("vc_test_growpatch_bounds");
++
++    const int nz = 192, ny = 256, nx = 256;
++    fs::path zarr_dir = tmp.path / "ct.zarr";
++    fs::path ng_dir = tmp.path / "normal_grids";
++    write_tilted_sheet_dataset(zarr_dir, ng_dir, nz, ny, nx);
++
++    vcr::cache::configureProcessCaches({.memoryBytes = size_t(256ULL * 1024 * 1024)});
++    auto volume = Volume::New(zarr_dir);
++    auto level0 = std::make_shared<vcr::zarr::OpenedArray>(volume->openLevel(0));
++    (void)vc::cuda::toolReader(*level0);
++    vcr::Array& arr = *level0->array;
++
++    auto params = [&](int z_min, int z_max, int x_max, double margin = 40) {
++        return nlohmann::json{{"bounds_margin", margin}, {"normal_grid_path", ng_dir.string()}, {"step_size", 12.0}, {"voxelsize", 9.362},
++                              {"min_area_cm", 0.0}, {"thread_limit", 1}, {"generations", 6},
++                              {"x_min", 16}, {"x_max", x_max}, {"y_min", 16}, {"y_max", 240},
++                              {"z_min", z_min}, {"z_max", z_max}, {"snap_weight", 0.5}, {"normal_weight", 10.0}};
++    };
++
++    // The first run also writes snapshots (snapshot-interval 1); the last
++    // snapshot on disk must hold the same guarantee as the returned surface.
++    const fs::path snap = tmp.path / "snapshot";
++    for (const auto& [z_min, z_max, x_max] : {std::tuple{80, 112, 240}, std::tuple{10, 182, 150}}) {
++        auto p = params(z_min, z_max, x_max);
++        const bool with_snapshot = x_max == 240;
++        if (with_snapshot) p["snapshot-interval"] = 1;
++        std::unique_ptr<QuadSurface> surf(tracer(arr, 1.0f, cv::Vec3f(128.f, 128.f, 96.f), p, 9.362f, nullptr,
++                                                 with_snapshot ? snap : fs::path()));
++        const Extent e = extent(surf.get());
++        MESSAGE("z " << z_min << ".." << z_max << ", x_max " << x_max << ": " << e.valid << " vertices, z "
++                << e.zmin << ".." << e.zmax << ", x max " << e.xmax);
++        CHECK(e.valid >= 20);
++        CHECK(e.zmin >= z_min);
++        CHECK(e.zmax <= z_max);
++        CHECK(e.xmax <= x_max);
++        if (with_snapshot) {
++            REQUIRE(fs::exists(snap / "z.tif"));
++            std::unique_ptr<QuadSurface> saved = load_quad_from_tifxyz(snap);
++            const Extent es = extent(saved.get());
++            MESSAGE("last snapshot: " << es.valid << " vertices, z " << es.zmin << ".." << es.zmax);
++            CHECK(es.valid >= 20);
++            CHECK(es.zmin >= z_min);
++            CHECK(es.zmax <= z_max);
++        }
++    }
++
++    // The seed (z 96) lies below z_min 100: the seed quad and any vertex the
++    // solve moves past a limit are new vertices and must not be in the output.
++    // With bounds_margin 0 nothing can be admitted from there, so the output
++    // may be empty; with bounds_margin 40 the sheet grows into the band.
++    for (const int margin : {40, 0}) {
++        std::unique_ptr<QuadSurface> surf(tracer(arr, 1.0f, cv::Vec3f(128.f, 128.f, 96.f), params(100, 140, 240, margin), 9.362f, nullptr));
++        const Extent e = extent(surf.get());
++        MESSAGE("seed below z_min 100, bounds_margin " << margin << ": " << e.valid << " vertices, z " << e.zmin << ".."
++                << e.zmax);
++        if (margin > 0) CHECK(e.valid >= 10);
++        CHECK(e.zmin >= 100);
++        CHECK(e.zmax <= 140);
++    }
++
++    // A huge bounds_margin is clamped (to 1e6 voxels) instead of overflowing
++    // the widened limits, so growth still runs and the strict limits hold.
++    {
++        std::unique_ptr<QuadSurface> surf(tracer(arr, 1.0f, cv::Vec3f(128.f, 128.f, 96.f),
++                                                 params(80, 112, 240, double(std::numeric_limits<int>::max())), 9.362f, nullptr));
++        const Extent e = extent(surf.get());
++        MESSAGE("bounds_margin INT_MAX: " << e.valid << " vertices, z " << e.zmin << ".." << e.zmax);
++        CHECK(e.valid >= 20);
++        CHECK(e.zmin >= 80);
++        CHECK(e.zmax <= 112);
++    }
++}
+diff --git a/volume-cartographer/docs/grow_patch_point_corrections.md b/volume-cartographer/docs/grow_patch_point_corrections.md
+index 1008c311e..dff49e197 100644
+--- a/volume-cartographer/docs/grow_patch_point_corrections.md
++++ b/volume-cartographer/docs/grow_patch_point_corrections.md
+@@ -34,6 +34,7 @@ When a correction solves a position at a masked vertex, the saved surface keeps
+ 
+ ### config json for vc_grow_seg_from_seed
+ - z_min,z_max - limits z range -> useful to solve a long spiral, can be quite thin (just a few quads)
++- bounds_margin - voxels (default 0 = strict, opt-in e.g. 40, clamped to 0..1e6) by which x/y/z_min/max are widened while growing; vertices outside the strict limits are removed from every snapshot and output surface, except vertices imported from a resumed surface; ROI inpainting uses 0
+ - "snapshot-interval" - in tifxyz mode (`--target-dir`) saves snapshot_gen_XXX snapshots at the specified interval; store mode writes no snapshots
+ 
+ ### vc_grow_seg_from_seed

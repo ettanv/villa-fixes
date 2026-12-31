@@ -1,0 +1,476 @@
+diff --git a/volume-cartographer/apps/src/vc_render_tifxyz.cpp b/volume-cartographer/apps/src/vc_render_tifxyz.cpp
+index 73c24fc..9f16a01 100644
+--- a/volume-cartographer/apps/src/vc_render_tifxyz.cpp
++++ b/volume-cartographer/apps/src/vc_render_tifxyz.cpp
+@@ -33,6 +33,7 @@
+ #include <cmath>
+ #include <set>
+ #include <cctype>
++#include <charconv>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdarg>
+@@ -57,6 +58,7 @@ using Affine = vcr::catalog::Affine;
+ static constexpr double kScaleTolerance = 0.10;
+ static FILE* g_logFile = nullptr;       // non-null when --log-path active
+ static std::string g_logPrefix;         // e.g. "[part 2/8] " — prepended when logging to file
++static bool g_canonicalGrid = false;  // reconstruct published native layers on the full canvas
+ static bool g_flipNormals = false;      // negate surface normals (--flip-normals); reverses slice ordering along the normal
+ static bool g_logRunning = false;      // protected by g_logFlushMutex
+ static std::mutex g_logFlushMutex;
+@@ -192,14 +194,27 @@ static LevelMap mapToLevel(const vcr::zarr::LevelPlacement& working, const vcr::
+ struct RenderSurface {
+     cv::Mat_<cv::Vec3f> vertices;
+     std::unique_ptr<vcr::grid::Surface> grid;
++    std::vector<std::uint8_t> adjacent;  // x and x+1 belong to the same component
+ };
+ 
+ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpolation interpolation, float scaleSeg,
+                                    bool hasAffine, const Affine& aff, const LevelMap& level)
+ {
+     RenderSurface r;
++    if (g_canonicalGrid) {
++        // Coordinates are already in native voxel space. Keep the input alive
++        // by reference and evaluate normals only for knots the crop needs.
++        r.vertices = *surf.rawPointsPtr();
++        const auto pieces = surf.gridOptions().components;
++        const int w = r.vertices.cols;
++        r.adjacent.assign(w, pieces.empty());
++        for (auto [first, last] : pieces)
++            for (int x = std::max(0, first); x + 1 < std::min(last, w); ++x)
++                r.adjacent[x] = 1;
++        return r;
++    }
+     std::vector<std::uint8_t> valid;
+-    surf.gridVertices(valid);
++    (void)surf.gridVertices(valid);
+     r.vertices = surf.rawPointsPtr()->clone();
+     for (auto& v : r.vertices) {
+         if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) {
+@@ -226,6 +241,175 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
+     return r;
+ }
+ 
++// Reconstruct the historical sampling phase without materializing a whole
++// surface. Storage chunks, crops and thread partitions must never reset it.
++struct CanvasKnot {
++    int lower, nearest;
++    float weight;
++};
++
++static CanvasKnot canvasKnot(int pixel, float scale, int length)
++{
++    constexpr int span = 128, halo = 4;
++    const int start = (pixel / span) * span;
++    const float center = (float(start) + 0.5f) * scale;
++    const float origin = float(double(center) - double(halo) * scale);
++    const float p = std::fma(float(pixel - start + halo), scale, origin);
++    if (!(p >= 0 && p < float(length - 1))) return {-1, 0, 0};
++    return {int(p), int(p + 0.5f), p - float(int(p))};
++}
++
++static cv::Vec3f publishedBlend(cv::Vec3f a, cv::Vec3f b, float w)
++{
++    for (int k = 0; k < 3; ++k)
++        a[k] = std::fma(a[k], 1.f - w, b[k] * w);
++    return a;
++}
++
++// The published pipeline normalized at the knot, then again before walking
++// the ray. Each rounding site matters for a bitwise comparison.
++static cv::Vec3f canvasNormal(const RenderSurface& s, int x, int y)
++{
++    const auto& v = s.vertices;
++    const auto invalid = cv::Vec3f::all(NAN);
++    if (x < 1 || y < 1 || x + 1 >= v.cols || y + 1 >= v.rows ||
++        !s.adjacent[x-1] || !s.adjacent[x]) return invalid;
++    const auto dx = v(y, x+1) - v(y, x-1);
++    const auto dy = v(y+1, x) - v(y-1, x);
++    cv::Vec3f n;
++    for (int k = 0; k < 3; ++k) {
++        const int a = (k+1) % 3, b = (k+2) % 3;
++        n[k] = std::fma(dx[a], dy[b], -dx[b] * dy[a]);
++    }
++    for (int pass = 0; pass < 2; ++pass) {
++        const float xy = std::fma(n[0], n[0], n[1] * n[1]);
++        const float len = std::sqrt(std::fma(n[2], n[2], xy));
++        if (!(len > 0) || !std::isfinite(len)) return invalid;
++        n *= 1.f / len;
++    }
++    return n;
++}
++
++// The normal grid sampler adds eight weighted products. That rounds differently
++// from x -> y -> z interpolation near integer thresholds. Use the same reader
++// and its chunk cache, with a tile-local pin for each of eight corner blocks.
++class PublishedVoxels {
++    using I = std::int64_t;
++    struct Block {
++        I x = -1, y = -1, z = -1;
++        vcr::ChunkPtr bytes;
++    };
++    vcr::Array& volume;
++    const I sx, sy, sz;
++    const I nx, ny, nz;
++    const float fill;
++    Block blocks[8];
++    // A scan across the layers usually stays in a single CT chunk. Retain
++    // the bounds of its valid trilinear cells to avoid six divisions per
++    // sample. Pinning the bytes here also protects against slot replacement.
++    vcr::ChunkPtr active;
++    I x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
++
++    const std::uint8_t* interior(I x, I y, I z) const {
++        if (!active) return nullptr;
++        return active->data() + ((z - z0) * sy + (y - y0)) * sx + (x - x0);
++    }
++
++    bool inside(I x, I y, I z) const {
++        return x >= x0 && x < x1 && y >= y0 && y < y1 && z >= z0 && z < z1;
++    }
++
++    void select(I x, I y, I z) {
++        const I a = x / sx, b = y / sy, c = z / sz;
++        x0 = a * sx; y0 = b * sy; z0 = c * sz;
++        x1 = std::min(nx, x0 + sx) - 1;
++        y1 = std::min(ny, y0 + sy) - 1;
++        z1 = std::min(nz, z0 + sz) - 1;
++        active = lookup(a, b, c);
++    }
++
++    const vcr::ChunkPtr& lookup(I a, I b, I c) {
++        auto& block = blocks[(a & 1) + 2 * (b & 1) + 4 * (c & 1)];
++        if (a != block.x || b != block.y || c != block.z)
++            block = {a, b, c, volume.chunk({c, b, a})};
++        return block.bytes;
++    }
++
++    float voxel(I x, I y, I z) {
++        if (x >= nx || y >= ny || z >= nz) return 0.f;
++        const I a = x / sx, b = y / sy, c = z / sz;
++        const auto& data = lookup(a, b, c);
++        return data ? (*data)[((z - c * sz) * sy + (y - b * sy)) * sx + (x - a * sx)] : fill;
++    }
++    static float mix(float a, float b, float t) { return std::fma(t, b - a, a); }
++
++public:
++    explicit PublishedVoxels(vcr::Array& v)
++        : volume(v), sx(v.spec().chunks[2]), sy(v.spec().chunks[1]), sz(v.spec().chunks[0]),
++          nx(v.spec().shape[2]), ny(v.spec().shape[1]), nz(v.spec().shape[0]), fill(v.spec().fill[0]) {}
++
++    float sample(float u, float v, float w) {
++        if (!(u >= 0 && v >= 0 && w >= 0 && u < nx && v < ny && w < nz)) return NAN;
++        const I x = I(u), y = I(v), z = I(w);
++        const float fx = u - float(x), fy = v - float(y), fz = w - float(z);
++        if (!inside(x, y, z)) select(x, y, z);
++        if (inside(x, y, z)) {
++            const auto* p = interior(x, y, z);
++            if (!p) return fill;
++            const auto row = [&](I i) { return mix(p[i], p[i + 1], fx); };
++            const I plane = sy * sx;
++            return mix(mix(row(0), row(sx), fy), mix(row(plane), row(plane + sx), fy), fz);
++        }
++        const auto row = [&](I j, I k) { return mix(voxel(x, j, k), voxel(x + 1, j, k), fx); };
++        return mix(mix(row(y, z), row(y + 1, z), fy), mix(row(y, z + 1), row(y + 1, z + 1), fy), fz);
++    }
++};
++
++static vcr::grid::Result canvasLayers(const RenderSurface& s, cv::Vec2f scale, cv::Point start,
++                                       cv::Size size, vcr::Array& volume, const std::vector<float>& offsets)
++{
++    const auto& v = s.vertices;
++    PublishedVoxels voxels(volume);
++    vcr::grid::Result out;
++    out.width = size.width;
++    out.height = size.height;
++    out.layers = int(offsets.size());
++    const size_t count = size_t(size.width) * size.height;
++    out.values.assign(count * offsets.size(), NAN);
++
++    std::vector<CanvasKnot> xs;
++    xs.reserve(size.width);
++    for (int x = 0; x < size.width; ++x)
++        xs.push_back(canvasKnot(start.x + x, scale[0], v.cols));
++    for (int y = 0; y < size.height; ++y) {
++        const auto row = canvasKnot(start.y + y, scale[1], v.rows);
++        const int j = row.lower;
++        if (j < 0) continue;
++        int cached = -1;
++        cv::Vec3f n = cv::Vec3f::all(NAN);
++        for (int x = 0; x < size.width; ++x) {
++            const auto col = xs[x];
++            const int i = col.lower;
++            if (i < 0 || !s.adjacent[i]) continue;
++            if (cached != col.nearest) {
++                cached = col.nearest;
++                n = canvasNormal(s, cached, row.nearest);
++            }
++            if (!std::isfinite(n[0])) continue;
++            const auto a = publishedBlend(v(j, i), v(j, i + 1), col.weight);
++            const auto b = publishedBlend(v(j + 1, i), v(j + 1, i + 1), col.weight);
++            const auto p = publishedBlend(a, b, row.weight);
++            if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
++            for (size_t z = 0; z < offsets.size(); ++z) {
++                const float d = g_flipNormals ? -offsets[z] : offsets[z];
++                out.values[z * count + size_t(y) * size.width + x] =
++                    voxels.sample(std::fma(n[0], d, p[0]), std::fma(n[1], d, p[1]), std::fma(n[2], d, p[2]));
++            }
++        }
++    }
++    return out;
++}
++
+ // A tile's layers at `offsets` along the (--flip-normals: negated) normal, linear or
+ // nearest, optionally reduced to one image; NaN where the surface has no point.
+ static vcr::grid::Result sampleTile(const RenderSurface& surface, const vcr::grid::Raster& raster,
+@@ -245,7 +429,7 @@ static vcr::grid::Result sampleTile(const RenderSurface& surface, const vcr::gri
+ }
+ 
+ // One image of a result: pixels without a value read 0; integer intensities
+-// round to nearest, ties to even.
++// round to nearest, ties to even, except for the historical uint8 truncation.
+ template <typename T>
+ static cv::Mat toImage(const vcr::grid::Result& result, int layer)
+ {
+@@ -254,8 +438,10 @@ static cv::Mat toImage(const vcr::grid::Result& result, int layer)
+     const float* v = result.values.data() + std::size_t(layer) * n;
+     if constexpr (std::is_same_v<T, uint16_t>)
+         vcr::display::toUint16(v, n, out[0]);
+-    else if constexpr (std::is_same_v<T, uint8_t>)
+-        vcr::display::toUint8(v, n, out[0], nullptr, {1, vcr::display::Rounding::NearestEven, true});
++    else if constexpr (std::is_same_v<T, uint8_t>) {
++        using R = vcr::display::Rounding;
++        vcr::display::toUint8(v, n, out[0], nullptr, {1, g_canonicalGrid ? R::Truncate : R::NearestEven, true});
++    }
+     else
+         static_assert(std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t>);
+     return out;
+@@ -277,15 +463,37 @@ enum class AccumType { Max, Mean, Median, Alpha, BeerLambert };
+ // advances exactly one level-g voxel. (Do NOT scale by ds_scale here — that would make
+ // the through-normal spacing the native/level-0 resolution while the in-plane spacing is
+ // level-g, yielding an anisotropic stack that mismatches the isotropic .zattrs scale.)
+-static std::vector<float> buildOffsetList(int numSlices, double sliceStep,
++// Use the parent stack's physical offsets even if the requested interval
++// has a different parity. All indices are in output order (before applying
++// the sign of the normal), zero based and half-open.
++struct SliceWindow {
++    int depth = 0;
++    int start = 0;
++    int stop = 0;
++
++    bool parse(const std::string& arg, int parent) {
++        const auto pos = arg.find(':');
++        if (pos == std::string::npos) return false;
++        const char* first = arg.data();
++        const char* end = first + arg.size();
++        const auto a = std::from_chars(first, first + pos, start);
++        const auto b = std::from_chars(first + pos + 1, end, stop);
++        depth = parent;
++        return a.ec == std::errc{} && a.ptr == first + pos &&
++               b.ec == std::errc{} && b.ptr == end &&
++               0 <= start && start < stop && stop <= parent;
++    }
++};
++
++static std::vector<float> buildOffsetList(int numSlices, double sliceStep, const SliceWindow& window,
+                                            const std::vector<float>& accumOffsets)
+ {
+-    double center = 0.5 * (std::max(1, numSlices) - 1.0);
++    double center = 0.5 * (std::max(1, window.depth ? window.depth : numSlices) - 1.0);
+     size_t sps = std::max<size_t>(1, accumOffsets.size());
+     std::vector<float> out;
+     out.reserve(numSlices * sps);
+     for (int zi = 0; zi < numSlices; zi++) {
+-        float base = float((zi - center) * sliceStep);
++        float base = float((zi + window.start - center) * sliceStep);
+         if (accumOffsets.empty())
+             out.push_back(base);
+         else
+@@ -412,7 +620,7 @@ static void renderTiles(
+     const QuadSurface& surf, const RenderSurface& surface, vcr::Array& volume, const vcr::ElementType& type,
+     const cv::Size& fullSize, const cv::Rect& crop, const cv::Size& tgtSize,
+     float renderScale,
+-    int numSlices, double sliceStep,
++    int numSlices, double sliceStep, const SliceWindow& window,
+     const std::vector<float>& accumOffsets, AccumType accumType,
+     bool isComposite, int compositeStart, int compositeEnd,
+     const vcr::composite::Options& compositeMethod,
+@@ -422,7 +630,7 @@ static void renderTiles(
+     std::vector<std::unique_ptr<vcr::sources::TiffWriter>>* tifWriters,      // null: no TIFF output
+     bool quickTif, bool resume)
+ {
+-    const auto allOffsets = buildOffsetList(numSlices, sliceStep, accumOffsets);
++    const auto allOffsets = buildOffsetList(numSlices, sliceStep, window, accumOffsets);
+     const std::size_t sps = std::max<std::size_t>(1, accumOffsets.size());
+     // --accum: each slice reduces its sub-steps.
+     std::optional<vcr::composite::Options> accumMethod;
+@@ -479,7 +687,9 @@ static void renderTiles(
+                     slices.push_back(toImage<T>(sampleTile(surface, raster, volume, type, steps, 1, accumMethod), 0));
+                 }
+             } else {
+-                const auto layers = sampleTile(surface, raster, volume, type, allOffsets, 1, std::nullopt);
++                const auto layers = g_canonicalGrid
++                    ? canvasLayers(surface, surf._scale, crop.tl() + src.tl(), src.size(), volume, allOffsets)
++                    : sampleTile(surface, raster, volume, type, allOffsets, 1, std::nullopt);
+                 for (int zi = 0; zi < numSlices; ++zi)
+                     slices.push_back(toImage<T>(layers, zi));
+             }
+@@ -657,7 +867,7 @@ const vcr::zarr::PyramidOptions kRenderPyramid{5, {1, 2, 2}};
+ // level's factor over level 0 and no unit, as OME-NGFF 0.4 asks, and say why.
+ void writeZarrAttrs(const std::filesystem::path& outDir,
+                     const std::filesystem::path& volPath, int groupIdx,
+-                    size_t baseZ, double sliceStep, double accumStep,
++                    size_t baseZ, double sliceStep, double accumStep, const SliceWindow& window,
+                     const std::string& accumTypeStr, size_t accumSamples,
+                     const cv::Size& canvasSize, size_t CZ, size_t CH, size_t CW,
+                     double baseVoxelSize, const std::string& voxelUnit,
+@@ -691,6 +901,16 @@ void writeZarrAttrs(const std::filesystem::path& outDir,
+         attrs["accum_type"] = accumTypeStr;
+         attrs["accum_samples"] = int(accumSamples);
+     }
++    if (window.depth) {
++        attrs["slice_window"] = {{"parent_depth", window.depth},
++                                 {"start", window.start}, {"stop_exclusive", window.stop},
++                                 {"flip_normals", g_flipNormals}};
++    }
++    if (g_canonicalGrid) {
++        attrs["surface_coordinate_grid"] = "canvas-128-halo4-v1";
++        attrs["surface_sampling"] = "central-stencil";
++        attrs["flip_normals"] = g_flipNormals;
++    }
+     vcr::zarr::writeAttributes(outDir, attrs);
+ }
+ 
+@@ -885,6 +1105,12 @@ int main(int argc, char *argv[])
+         ("log-path", po::value<std::string>(), "Log all output to file instead of stdout/stderr")
+         ("timeout", po::value<int>()->default_value(0), "Kill process if not finished within N minutes")
+         ("num-slices,n", po::value<int>()->default_value(1), "Number of slices to render")
++        ("canonical-grid", po::bool_switch(),
++            "Replay native published layers on the absolute 128-pixel lattice. CPU uint8, level 0, "
++            "unit scale, single part. No transform, reduction, explicit interpolation, pre or resume.")
++        ("slice-window", po::value<std::string>(),
++            "Render only layers START:STOP (0-based, stop excluded) of --num-slices. Preserves the original offsets. "
++            "Fresh single-part Zarr only, without accum, composite, --pre or --resume.")
+         ("slice-step", po::value<float>()->default_value(1.0f), "Spacing between slices along normal")
+         ("accum", po::value<float>()->default_value(0.0f), "Accumulation sub-step (0 = disabled)")
+         ("accum-type", po::value<std::string>()->default_value("max"),
+@@ -1093,6 +1319,18 @@ int main(int argc, char *argv[])
+     const bool isCompositeMode = requestComposite
+         || accumType == AccumType::Alpha || accumType == AccumType::BeerLambert;
+ 
++    SliceWindow window;
++    if (parsed.count("slice-window")) {
++        if (!window.parse(parsed["slice-window"].as<std::string>(), num_slices)
++            || !wantZarr || wantTif || numParts != 1 || pre_flag || resumeFlag
++            || isCompositeMode || accum_step > 0) {
++            logPrintf(stderr, "Error: --slice-window needs 0 <= START < STOP <= --num-slices "
++                              "and a fresh single-part layer Zarr (no resume, pre, TIFF or reduction)\n");
++            return EXIT_FAILURE;
++        }
++        num_slices = window.stop - window.start;
++    }
++
+     // Without layers to reduce, the slices are the sampled layers and accumType is never
+     // read, so an explicit max/mean/median here changes nothing. Say so rather than stay quiet.
+     if (accum_step <= 0 && !isCompositeMode
+@@ -1151,6 +1389,17 @@ int main(int argc, char *argv[])
+     }
+ 
+     float scale_seg = parsed["scale-segmentation"].as<float>();
++    g_canonicalGrid = parsed["canonical-grid"].as<bool>();
++    if (g_canonicalGrid) {
++        if (group_idx != 0 || tgt_scale != 1.f || scale_seg != 1.f || view_volume || parsed.count("affine")
++            || resumeFlag || pre_flag || numParts != 1 || parsed["cuda"].as<bool>() || accum_step > 0
++            || isCompositeMode || !parsed["surface-interpolation"].defaulted()) {
++            logPrintf(stderr, "Error: --canonical-grid requires single-part native CPU layers at level 0, "
++                              "unit scale, automatic interpolation, no transform, pre or resume\n");
++            return EXIT_FAILURE;
++        }
++        interpolation = vcr::grid::Interpolation::Linear;
++    }
+     double rotate_angle = parsed["rotate"].as<double>();
+     int flip_axis = parsed["flip"].as<int>();
+     g_flipNormals = parsed["flip-normals"].as<bool>();
+@@ -1246,6 +1495,10 @@ int main(int argc, char *argv[])
+                   source->meta.dtype.c_str());
+         return EXIT_FAILURE;
+     }
++    if (g_canonicalGrid && sourceType.itemsize != 1) {
++        logPrintf(stderr, "Error: --canonical-grid requires uint8 CT data\n");
++        return EXIT_FAILURE;
++    }
+     if (parsed["cuda"].as<bool>()) {
+         try {
+             vc::cuda::enableForTool(parsed["cuda-cache-gb"].as<size_t>() << 30);
+@@ -1403,7 +1656,9 @@ int main(int argc, char *argv[])
+     }
+     if (flip_axis >= 0) logPrintf(stdout, "Flip: %s\n", flip_axis == 0 ? "V" : flip_axis == 1 ? "H" : "Both");
+     if (g_flipNormals) logPrintf(stdout, "Flip normals: on\n");
+-    if (interpolation == vcr::grid::Interpolation::Bicubic)
++    if (g_canonicalGrid)
++        logPrintf(stdout, "Surface interpolation: canonical canvas grid, nearest central normal, truncation\n");
++    else if (interpolation == vcr::grid::Interpolation::Bicubic)
+         logPrintf(stdout, "Surface interpolation: bicubic\n");
+ 
+     if (wantZarr) {
+@@ -1584,6 +1839,25 @@ int main(int argc, char *argv[])
+ 
+         if (wantZarr) {
+             outFilePath = zarrOutputArg;
++            // A partial window must never be reopened as a full, re-centered stack.
++            // Reserve a fresh destination and mark it before creating any chunks.
++            const auto marker = outFilePath / ".vc-slice-window";
++            if (window.depth) {
++                if (!std::filesystem::create_directories(outFilePath)) {
++                    logPrintf(stderr, "Error: --slice-window requires a new destination\n");
++                    return false;
++                }
++                std::ofstream mark(marker);
++                mark << window.depth << " " << window.start << " " << window.stop << "\n";
++                mark.close();
++                if (!mark) {
++                    logPrintf(stderr, "Error: cannot mark slice window\n");
++                    return false;
++                }
++            } else if (std::filesystem::exists(marker)) {
++                logPrintf(stderr, "Error: existing slice window, choose a fresh destination\n");
++                return false;
++            }
+ 
+             if (pre_flag) {
+                 logPrintf(stdout, "[pre] creating zarr + all levels...\n");
+@@ -1598,7 +1872,7 @@ int main(int argc, char *argv[])
+                 if (wantPyramid)
+                     vcr::zarr::createPyramidLevels(outFilePath, outputOptions, kRenderPyramid);
+ 
+-                writeZarrAttrs(outFilePath, vol_path, group_idx, baseZ, slice_step, accum_step,
++                writeZarrAttrs(outFilePath, vol_path, group_idx, baseZ, slice_step, accum_step, window,
+                                accum_type_str, accumOffsets.size(), outXY, baseZ, CH, CW,
+                                render_level_voxel_size, zarr_voxel_unit, tgt_scale);
+                 return true;
+@@ -1689,14 +1963,14 @@ int main(int argc, char *argv[])
+             auto* tifs = tifWriters.empty() ? nullptr : &tifWriters;
+             if (useU16)
+                 renderTiles<uint16_t>(*surf, surface, volume, sourceType,
+-                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step,
++                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step, window,
+                     accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
+                     compositeMethod, rotQuad, flip_axis, cvType,
+                     chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
+                     dsOut.get(), tifs, quickTif, resumeFlag);
+             else
+                 renderTiles<uint8_t>(*surf, surface, volume, sourceType,
+-                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step,
++                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step, window,
+                     accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
+                     compositeMethod, rotQuad, flip_axis, cvType,
+                     chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
+@@ -1726,7 +2000,7 @@ int main(int argc, char *argv[])
+ 
+             // --pre already writes attrs for multi-part; single-part writes here
+             if (numParts <= 1) {
+-                writeZarrAttrs(outFilePath, vol_path, group_idx, baseZ, slice_step, accum_step,
++                writeZarrAttrs(outFilePath, vol_path, group_idx, baseZ, slice_step, accum_step, window,
+                                accum_type_str, accumOffsets.size(), outXY, baseZ, CH, CW,
+                                render_level_voxel_size, zarr_voxel_unit, tgt_scale);
+             }

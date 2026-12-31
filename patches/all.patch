@@ -1,0 +1,1638 @@
+diff --git a/vesuvius/src/vesuvius/ink_detection/config.py b/vesuvius/src/vesuvius/ink_detection/config.py
+index fc7b29e..5038272 100644
+--- a/vesuvius/src/vesuvius/ink_detection/config.py
++++ b/vesuvius/src/vesuvius/ink_detection/config.py
+@@ -4,11 +4,14 @@ from __future__ import annotations
+ 
+ from copy import deepcopy
+ from dataclasses import dataclass, field
++import logging
+ import math
+ from pathlib import Path
+ from typing import Any, Literal, Mapping
+ 
+ 
++LOGGER = logging.getLogger(__name__)
++
+ InkMode = Literal["flat", "full_3d", "full_3d_single_wrap"]
+ PatchDiscoveryMode = Literal["labeled", "unlabeled"]
+ PatchFindingType = Literal["default", "subtiling"]
+@@ -1156,6 +1159,39 @@ class InkConfig:
+             raise TypeError("ink config must be an object")
+         return cls._from_canonical_mapping(deepcopy(dict(authored)))
+ 
++    @classmethod
++    def for_inference(cls, authored: Mapping[str, Any]) -> "InkConfig":
++        """Parse a checkpoint's stored config when only its predictions are needed.
++
++        The loss and the augmentation preset say how a checkpoint was trained, not
++        how it reads. When one of them is unknown to this version it falls back to
++        its default with a warning, so readers trained with other recipes still
++        load. Every other field is validated exactly as in ``from_mapping``.
++        """
++
++        if not isinstance(authored, Mapping):
++            raise TypeError("ink config must be an object")
++        canonical = deepcopy(dict(authored))
++        for section, parse, keys in (
++            ("loss", LossConfig.from_mapping, ("loss",)),
++            (
++                "augmentation",
++                AugmentationConfig.from_mapping,
++                ("augmentation_preset", "augmentation_rotation_axes"),
++            ),
++        ):
++            try:
++                parse(canonical)
++            except (TypeError, ValueError) as error:
++                for key in keys:
++                    canonical.pop(key, None)
++                LOGGER.warning(
++                    "Ignoring the checkpoint's training-only %s settings: %s",
++                    section,
++                    error,
++                )
++        return cls._from_canonical_mapping(canonical)
++
+     @classmethod
+     def _from_canonical_mapping(
+         cls, canonical: Mapping[str, Any]
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/infer.py b/vesuvius/src/vesuvius/ink_detection/inference/infer.py
+index 30d7b8f..0ed5b23 100644
+--- a/vesuvius/src/vesuvius/ink_detection/inference/infer.py
++++ b/vesuvius/src/vesuvius/ink_detection/inference/infer.py
+@@ -1190,7 +1190,7 @@ def configure_single_model(
+         raise ValueError(
+             f"Inference checkpoint {str(checkpoint)!r} requires a config mapping"
+         )
+-    config = InkConfig.from_mapping(payload["config"])
++    config = InkConfig.for_inference(payload["config"])
+     if config.data.mode != "flat":
+         raise ValueError(
+             f"Flat inference requires checkpoint mode='flat', got {config.data.mode!r}"
+diff --git a/vesuvius/src/vesuvius/ink_detection/models/checkpoint.py b/vesuvius/src/vesuvius/ink_detection/models/checkpoint.py
+index 4fd8915..10144e4 100644
+--- a/vesuvius/src/vesuvius/ink_detection/models/checkpoint.py
++++ b/vesuvius/src/vesuvius/ink_detection/models/checkpoint.py
+@@ -151,7 +151,7 @@ def config_from_checkpoint(
+     *,
+     source: str | Path = "<memory>",
+ ) -> InkConfig:
+-    """Reconstruct the typed configuration when a checkpoint stores one."""
++    """Reconstruct the typed configuration a checkpoint stores, for inference."""
+ 
+     if not isinstance(checkpoint, Mapping):
+         raise ValueError(f"Checkpoint {str(source)!r} must contain a mapping")
+@@ -159,4 +159,4 @@ def config_from_checkpoint(
+         raise KeyError(
+             f"Checkpoint {str(source)!r} is missing required field 'config'"
+         )
+-    return InkConfig.from_mapping(checkpoint["config"])
++    return InkConfig.for_inference(checkpoint["config"])
+diff --git a/vesuvius/tests/ink_detection/test_checkpoint_foundation.py b/vesuvius/tests/ink_detection/test_checkpoint_foundation.py
+index a542149..bd4d2ce 100644
+--- a/vesuvius/tests/ink_detection/test_checkpoint_foundation.py
++++ b/vesuvius/tests/ink_detection/test_checkpoint_foundation.py
+@@ -8,6 +8,7 @@ import pytest
+ import torch
+ from torch import nn
+ 
++from vesuvius.ink_detection.config import InkConfig
+ from vesuvius.ink_detection.models.checkpoint import (
+     config_from_checkpoint,
+     load_checkpoint,
+@@ -331,6 +332,45 @@ def test_checkpoint_file_loading_does_not_interpret_payload(tmp_path):
+     assert loaded["state_dict"].keys() == state.keys()
+ 
+ 
++@pytest.mark.parametrize(
++    "recipe",
++    [
++        # Reader v4 (github.com/DomRusso2/reader-v4)
++        {
++            "loss": {
++                "terms": [
++                    {"name": "BrierNNPULoss", "weight": 1.0},
++                    {"name": "LabelSmoothedDCAndBCELoss", "weight": 0.25},
++                ]
++            }
++        },
++        # Rectina m6 (huggingface.co/evilaliv3/rectina)
++        {"augmentation_preset": "default_masked_clipped_gamma"},
++    ],
++)
++def test_checkpoints_trained_with_other_recipes_load_for_inference(recipe, caplog):
++    authored = {**config_mapping(), **recipe}
++    known = InkConfig.from_mapping(config_mapping())
++
++    with caplog.at_level("WARNING"):
++        config = config_from_checkpoint({"config": authored})
++
++    assert config.model == known.model
++    assert config.data.normalization == known.data.normalization
++    assert "training-only" in caplog.text
++    # Training from the same file must still fail: the recipe is not available here.
++    with pytest.raises(ValueError):
++        InkConfig.from_mapping(authored)
++
++
++def test_inference_still_rejects_an_unknown_model():
++    authored = config_mapping()
++    authored["model_type"] = "not_a_model"
++
++    with pytest.raises(ValueError):
++        config_from_checkpoint({"config": authored})
++
++
+ def test_config_is_required_only_when_reconstructing_config():
+     with pytest.raises(KeyError, match="config"):
+         config_from_checkpoint({"model": nn.Linear(2, 1).state_dict()})
+diff --git a/volume-cartographer/apps/src/vc_render_tifxyz.cpp b/volume-cartographer/apps/src/vc_render_tifxyz.cpp
+index 73c24fc..9f16a01 100644
+--- a/volume-cartographer/apps/src/vc_render_tifxyz.cpp
++++ b/volume-cartographer/apps/src/vc_render_tifxyz.cpp
+@@ -33,6 +33,7 @@
+ #include <cmath>
+ #include <set>
+ #include <cctype>
++#include <charconv>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdarg>
+@@ -57,6 +58,7 @@ using Affine = vcr::catalog::Affine;
+ static constexpr double kScaleTolerance = 0.10;
+ static FILE* g_logFile = nullptr;       // non-null when --log-path active
+ static std::string g_logPrefix;         // e.g. "[part 2/8] " — prepended when logging to file
++static bool g_canonicalGrid = false;  // reconstruct published native layers on the full canvas
+ static bool g_flipNormals = false;      // negate surface normals (--flip-normals); reverses slice ordering along the normal
+ static bool g_logRunning = false;      // protected by g_logFlushMutex
+ static std::mutex g_logFlushMutex;
+@@ -192,14 +194,27 @@ static LevelMap mapToLevel(const vcr::zarr::LevelPlacement& working, const vcr::
+ struct RenderSurface {
+     cv::Mat_<cv::Vec3f> vertices;
+     std::unique_ptr<vcr::grid::Surface> grid;
++    std::vector<std::uint8_t> adjacent;  // x and x+1 belong to the same component
+ };
+ 
+ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpolation interpolation, float scaleSeg,
+                                    bool hasAffine, const Affine& aff, const LevelMap& level)
+ {
+     RenderSurface r;
++    if (g_canonicalGrid) {
++        // Coordinates are already in native voxel space. Keep the input alive
++        // by reference and evaluate normals only for knots the crop needs.
++        r.vertices = *surf.rawPointsPtr();
++        const auto pieces = surf.gridOptions().components;
++        const int w = r.vertices.cols;
++        r.adjacent.assign(w, pieces.empty());
++        for (auto [first, last] : pieces)
++            for (int x = std::max(0, first); x + 1 < std::min(last, w); ++x)
++                r.adjacent[x] = 1;
++        return r;
++    }
+     std::vector<std::uint8_t> valid;
+-    surf.gridVertices(valid);
++    (void)surf.gridVertices(valid);
+     r.vertices = surf.rawPointsPtr()->clone();
+     for (auto& v : r.vertices) {
+         if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) {
+@@ -226,6 +241,175 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
+     return r;
+ }
+ 
++// Reconstruct the historical sampling phase without materializing a whole
++// surface. Storage chunks, crops and thread partitions must never reset it.
++struct CanvasKnot {
++    int lower, nearest;
++    float weight;
++};
++
++static CanvasKnot canvasKnot(int pixel, float scale, int length)
++{
++    constexpr int span = 128, halo = 4;
++    const int start = (pixel / span) * span;
++    const float center = (float(start) + 0.5f) * scale;
++    const float origin = float(double(center) - double(halo) * scale);
++    const float p = std::fma(float(pixel - start + halo), scale, origin);
++    if (!(p >= 0 && p < float(length - 1))) return {-1, 0, 0};
++    return {int(p), int(p + 0.5f), p - float(int(p))};
++}
++
++static cv::Vec3f publishedBlend(cv::Vec3f a, cv::Vec3f b, float w)
++{
++    for (int k = 0; k < 3; ++k)
++        a[k] = std::fma(a[k], 1.f - w, b[k] * w);
++    return a;
++}
++
++// The published pipeline normalized at the knot, then again before walking
++// the ray. Each rounding site matters for a bitwise comparison.
++static cv::Vec3f canvasNormal(const RenderSurface& s, int x, int y)
++{
++    const auto& v = s.vertices;
++    const auto invalid = cv::Vec3f::all(NAN);
++    if (x < 1 || y < 1 || x + 1 >= v.cols || y + 1 >= v.rows ||
++        !s.adjacent[x-1] || !s.adjacent[x]) return invalid;
++    const auto dx = v(y, x+1) - v(y, x-1);
++    const auto dy = v(y+1, x) - v(y-1, x);
++    cv::Vec3f n;
++    for (int k = 0; k < 3; ++k) {
++        const int a = (k+1) % 3, b = (k+2) % 3;
++        n[k] = std::fma(dx[a], dy[b], -dx[b] * dy[a]);
++    }
++    for (int pass = 0; pass < 2; ++pass) {
++        const float xy = std::fma(n[0], n[0], n[1] * n[1]);
++        const float len = std::sqrt(std::fma(n[2], n[2], xy));
++        if (!(len > 0) || !std::isfinite(len)) return invalid;
++        n *= 1.f / len;
++    }
++    return n;
++}
++
++// The normal grid sampler adds eight weighted products. That rounds differently
++// from x -> y -> z interpolation near integer thresholds. Use the same reader
++// and its chunk cache, with a tile-local pin for each of eight corner blocks.
++class PublishedVoxels {
++    using I = std::int64_t;
++    struct Block {
++        I x = -1, y = -1, z = -1;
++        vcr::ChunkPtr bytes;
++    };
++    vcr::Array& volume;
++    const I sx, sy, sz;
++    const I nx, ny, nz;
++    const float fill;
++    Block blocks[8];
++    // A scan across the layers usually stays in a single CT chunk. Retain
++    // the bounds of its valid trilinear cells to avoid six divisions per
++    // sample. Pinning the bytes here also protects against slot replacement.
++    vcr::ChunkPtr active;
++    I x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
++
++    const std::uint8_t* interior(I x, I y, I z) const {
++        if (!active) return nullptr;
++        return active->data() + ((z - z0) * sy + (y - y0)) * sx + (x - x0);
++    }
++
++    bool inside(I x, I y, I z) const {
++        return x >= x0 && x < x1 && y >= y0 && y < y1 && z >= z0 && z < z1;
++    }
++
++    void select(I x, I y, I z) {
++        const I a = x / sx, b = y / sy, c = z / sz;
++        x0 = a * sx; y0 = b * sy; z0 = c * sz;
++        x1 = std::min(nx, x0 + sx) - 1;
++        y1 = std::min(ny, y0 + sy) - 1;
++        z1 = std::min(nz, z0 + sz) - 1;
++        active = lookup(a, b, c);
++    }
++
++    const vcr::ChunkPtr& lookup(I a, I b, I c) {
++        auto& block = blocks[(a & 1) + 2 * (b & 1) + 4 * (c & 1)];
++        if (a != block.x || b != block.y || c != block.z)
++            block = {a, b, c, volume.chunk({c, b, a})};
++        return block.bytes;
++    }
++
++    float voxel(I x, I y, I z) {
++        if (x >= nx || y >= ny || z >= nz) return 0.f;
++        const I a = x / sx, b = y / sy, c = z / sz;
++        const auto& data = lookup(a, b, c);
++        return data ? (*data)[((z - c * sz) * sy + (y - b * sy)) * sx + (x - a * sx)] : fill;
++    }
++    static float mix(float a, float b, float t) { return std::fma(t, b - a, a); }
++
++public:
++    explicit PublishedVoxels(vcr::Array& v)
++        : volume(v), sx(v.spec().chunks[2]), sy(v.spec().chunks[1]), sz(v.spec().chunks[0]),
++          nx(v.spec().shape[2]), ny(v.spec().shape[1]), nz(v.spec().shape[0]), fill(v.spec().fill[0]) {}
++
++    float sample(float u, float v, float w) {
++        if (!(u >= 0 && v >= 0 && w >= 0 && u < nx && v < ny && w < nz)) return NAN;
++        const I x = I(u), y = I(v), z = I(w);
++        const float fx = u - float(x), fy = v - float(y), fz = w - float(z);
++        if (!inside(x, y, z)) select(x, y, z);
++        if (inside(x, y, z)) {
++            const auto* p = interior(x, y, z);
++            if (!p) return fill;
++            const auto row = [&](I i) { return mix(p[i], p[i + 1], fx); };
++            const I plane = sy * sx;
++            return mix(mix(row(0), row(sx), fy), mix(row(plane), row(plane + sx), fy), fz);
++        }
++        const auto row = [&](I j, I k) { return mix(voxel(x, j, k), voxel(x + 1, j, k), fx); };
++        return mix(mix(row(y, z), row(y + 1, z), fy), mix(row(y, z + 1), row(y + 1, z + 1), fy), fz);
++    }
++};
++
++static vcr::grid::Result canvasLayers(const RenderSurface& s, cv::Vec2f scale, cv::Point start,
++                                       cv::Size size, vcr::Array& volume, const std::vector<float>& offsets)
++{
++    const auto& v = s.vertices;
++    PublishedVoxels voxels(volume);
++    vcr::grid::Result out;
++    out.width = size.width;
++    out.height = size.height;
++    out.layers = int(offsets.size());
++    const size_t count = size_t(size.width) * size.height;
++    out.values.assign(count * offsets.size(), NAN);
++
++    std::vector<CanvasKnot> xs;
++    xs.reserve(size.width);
++    for (int x = 0; x < size.width; ++x)
++        xs.push_back(canvasKnot(start.x + x, scale[0], v.cols));
++    for (int y = 0; y < size.height; ++y) {
++        const auto row = canvasKnot(start.y + y, scale[1], v.rows);
++        const int j = row.lower;
++        if (j < 0) continue;
++        int cached = -1;
++        cv::Vec3f n = cv::Vec3f::all(NAN);
++        for (int x = 0; x < size.width; ++x) {
++            const auto col = xs[x];
++            const int i = col.lower;
++            if (i < 0 || !s.adjacent[i]) continue;
++            if (cached != col.nearest) {
++                cached = col.nearest;
++                n = canvasNormal(s, cached, row.nearest);
++            }
++            if (!std::isfinite(n[0])) continue;
++            const auto a = publishedBlend(v(j, i), v(j, i + 1), col.weight);
++            const auto b = publishedBlend(v(j + 1, i), v(j + 1, i + 1), col.weight);
++            const auto p = publishedBlend(a, b, row.weight);
++            if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
++            for (size_t z = 0; z < offsets.size(); ++z) {
++                const float d = g_flipNormals ? -offsets[z] : offsets[z];
++                out.values[z * count + size_t(y) * size.width + x] =
++                    voxels.sample(std::fma(n[0], d, p[0]), std::fma(n[1], d, p[1]), std::fma(n[2], d, p[2]));
++            }
++        }
++    }
++    return out;
++}
++
+ // A tile's layers at `offsets` along the (--flip-normals: negated) normal, linear or
+ // nearest, optionally reduced to one image; NaN where the surface has no point.
+ static vcr::grid::Result sampleTile(const RenderSurface& surface, const vcr::grid::Raster& raster,
+@@ -245,7 +429,7 @@ static vcr::grid::Result sampleTile(const RenderSurface& surface, const vcr::gri
+ }
+ 
+ // One image of a result: pixels without a value read 0; integer intensities
+-// round to nearest, ties to even.
++// round to nearest, ties to even, except for the historical uint8 truncation.
+ template <typename T>
+ static cv::Mat toImage(const vcr::grid::Result& result, int layer)
+ {
+@@ -254,8 +438,10 @@ static cv::Mat toImage(const vcr::grid::Result& result, int layer)
+     const float* v = result.values.data() + std::size_t(layer) * n;
+     if constexpr (std::is_same_v<T, uint16_t>)
+         vcr::display::toUint16(v, n, out[0]);
+-    else if constexpr (std::is_same_v<T, uint8_t>)
+-        vcr::display::toUint8(v, n, out[0], nullptr, {1, vcr::display::Rounding::NearestEven, true});
++    else if constexpr (std::is_same_v<T, uint8_t>) {
++        using R = vcr::display::Rounding;
++        vcr::display::toUint8(v, n, out[0], nullptr, {1, g_canonicalGrid ? R::Truncate : R::NearestEven, true});
++    }
+     else
+         static_assert(std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t>);
+     return out;
+@@ -277,15 +463,37 @@ enum class AccumType { Max, Mean, Median, Alpha, BeerLambert };
+ // advances exactly one level-g voxel. (Do NOT scale by ds_scale here — that would make
+ // the through-normal spacing the native/level-0 resolution while the in-plane spacing is
+ // level-g, yielding an anisotropic stack that mismatches the isotropic .zattrs scale.)
+-static std::vector<float> buildOffsetList(int numSlices, double sliceStep,
++// Use the parent stack's physical offsets even if the requested interval
++// has a different parity. All indices are in output order (before applying
++// the sign of the normal), zero based and half-open.
++struct SliceWindow {
++    int depth = 0;
++    int start = 0;
++    int stop = 0;
++
++    bool parse(const std::string& arg, int parent) {
++        const auto pos = arg.find(':');
++        if (pos == std::string::npos) return false;
++        const char* first = arg.data();
++        const char* end = first + arg.size();
++        const auto a = std::from_chars(first, first + pos, start);
++        const auto b = std::from_chars(first + pos + 1, end, stop);
++        depth = parent;
++        return a.ec == std::errc{} && a.ptr == first + pos &&
++               b.ec == std::errc{} && b.ptr == end &&
++               0 <= start && start < stop && stop <= parent;
++    }
++};
++
++static std::vector<float> buildOffsetList(int numSlices, double sliceStep, const SliceWindow& window,
+                                            const std::vector<float>& accumOffsets)
+ {
+-    double center = 0.5 * (std::max(1, numSlices) - 1.0);
++    double center = 0.5 * (std::max(1, window.depth ? window.depth : numSlices) - 1.0);
+     size_t sps = std::max<size_t>(1, accumOffsets.size());
+     std::vector<float> out;
+     out.reserve(numSlices * sps);
+     for (int zi = 0; zi < numSlices; zi++) {
+-        float base = float((zi - center) * sliceStep);
++        float base = float((zi + window.start - center) * sliceStep);
+         if (accumOffsets.empty())
+             out.push_back(base);
+         else
+@@ -412,7 +620,7 @@ static void renderTiles(
+     const QuadSurface& surf, const RenderSurface& surface, vcr::Array& volume, const vcr::ElementType& type,
+     const cv::Size& fullSize, const cv::Rect& crop, const cv::Size& tgtSize,
+     float renderScale,
+-    int numSlices, double sliceStep,
++    int numSlices, double sliceStep, const SliceWindow& window,
+     const std::vector<float>& accumOffsets, AccumType accumType,
+     bool isComposite, int compositeStart, int compositeEnd,
+     const vcr::composite::Options& compositeMethod,
+@@ -422,7 +630,7 @@ static void renderTiles(
+     std::vector<std::unique_ptr<vcr::sources::TiffWriter>>* tifWriters,      // null: no TIFF output
+     bool quickTif, bool resume)
+ {
+-    const auto allOffsets = buildOffsetList(numSlices, sliceStep, accumOffsets);
++    const auto allOffsets = buildOffsetList(numSlices, sliceStep, window, accumOffsets);
+     const std::size_t sps = std::max<std::size_t>(1, accumOffsets.size());
+     // --accum: each slice reduces its sub-steps.
+     std::optional<vcr::composite::Options> accumMethod;
+@@ -479,7 +687,9 @@ static void renderTiles(
+                     slices.push_back(toImage<T>(sampleTile(surface, raster, volume, type, steps, 1, accumMethod), 0));
+                 }
+             } else {
+-                const auto layers = sampleTile(surface, raster, volume, type, allOffsets, 1, std::nullopt);
++                const auto layers = g_canonicalGrid
++                    ? canvasLayers(surface, surf._scale, crop.tl() + src.tl(), src.size(), volume, allOffsets)
++                    : sampleTile(surface, raster, volume, type, allOffsets, 1, std::nullopt);
+                 for (int zi = 0; zi < numSlices; ++zi)
+                     slices.push_back(toImage<T>(layers, zi));
+             }
+@@ -657,7 +867,7 @@ const vcr::zarr::PyramidOptions kRenderPyramid{5, {1, 2, 2}};
+ // level's factor over level 0 and no unit, as OME-NGFF 0.4 asks, and say why.
+ void writeZarrAttrs(const std::filesystem::path& outDir,
+                     const std::filesystem::path& volPath, int groupIdx,
+-                    size_t baseZ, double sliceStep, double accumStep,
++                    size_t baseZ, double sliceStep, double accumStep, const SliceWindow& window,
+                     const std::string& accumTypeStr, size_t accumSamples,
+                     const cv::Size& canvasSize, size_t CZ, size_t CH, size_t CW,
+                     double baseVoxelSize, const std::string& voxelUnit,
+@@ -691,6 +901,16 @@ void writeZarrAttrs(const std::filesystem::path& outDir,
+         attrs["accum_type"] = accumTypeStr;
+         attrs["accum_samples"] = int(accumSamples);
+     }
++    if (window.depth) {
++        attrs["slice_window"] = {{"parent_depth", window.depth},
++                                 {"start", window.start}, {"stop_exclusive", window.stop},
++                                 {"flip_normals", g_flipNormals}};
++    }
++    if (g_canonicalGrid) {
++        attrs["surface_coordinate_grid"] = "canvas-128-halo4-v1";
++        attrs["surface_sampling"] = "central-stencil";
++        attrs["flip_normals"] = g_flipNormals;
++    }
+     vcr::zarr::writeAttributes(outDir, attrs);
+ }
+ 
+@@ -885,6 +1105,12 @@ int main(int argc, char *argv[])
+         ("log-path", po::value<std::string>(), "Log all output to file instead of stdout/stderr")
+         ("timeout", po::value<int>()->default_value(0), "Kill process if not finished within N minutes")
+         ("num-slices,n", po::value<int>()->default_value(1), "Number of slices to render")
++        ("canonical-grid", po::bool_switch(),
++            "Replay native published layers on the absolute 128-pixel lattice. CPU uint8, level 0, "
++            "unit scale, single part. No transform, reduction, explicit interpolation, pre or resume.")
++        ("slice-window", po::value<std::string>(),
++            "Render only layers START:STOP (0-based, stop excluded) of --num-slices. Preserves the original offsets. "
++            "Fresh single-part Zarr only, without accum, composite, --pre or --resume.")
+         ("slice-step", po::value<float>()->default_value(1.0f), "Spacing between slices along normal")
+         ("accum", po::value<float>()->default_value(0.0f), "Accumulation sub-step (0 = disabled)")
+         ("accum-type", po::value<std::string>()->default_value("max"),
+@@ -1093,6 +1319,18 @@ int main(int argc, char *argv[])
+     const bool isCompositeMode = requestComposite
+         || accumType == AccumType::Alpha || accumType == AccumType::BeerLambert;
+ 
++    SliceWindow window;
++    if (parsed.count("slice-window")) {
++        if (!window.parse(parsed["slice-window"].as<std::string>(), num_slices)
++            || !wantZarr || wantTif || numParts != 1 || pre_flag || resumeFlag
++            || isCompositeMode || accum_step > 0) {
++            logPrintf(stderr, "Error: --slice-window needs 0 <= START < STOP <= --num-slices "
++                              "and a fresh single-part layer Zarr (no resume, pre, TIFF or reduction)\n");
++            return EXIT_FAILURE;
++        }
++        num_slices = window.stop - window.start;
++    }
++
+     // Without layers to reduce, the slices are the sampled layers and accumType is never
+     // read, so an explicit max/mean/median here changes nothing. Say so rather than stay quiet.
+     if (accum_step <= 0 && !isCompositeMode
+@@ -1151,6 +1389,17 @@ int main(int argc, char *argv[])
+     }
+ 
+     float scale_seg = parsed["scale-segmentation"].as<float>();
++    g_canonicalGrid = parsed["canonical-grid"].as<bool>();
++    if (g_canonicalGrid) {
++        if (group_idx != 0 || tgt_scale != 1.f || scale_seg != 1.f || view_volume || parsed.count("affine")
++            || resumeFlag || pre_flag || numParts != 1 || parsed["cuda"].as<bool>() || accum_step > 0
++            || isCompositeMode || !parsed["surface-interpolation"].defaulted()) {
++            logPrintf(stderr, "Error: --canonical-grid requires single-part native CPU layers at level 0, "
++                              "unit scale, automatic interpolation, no transform, pre or resume\n");
++            return EXIT_FAILURE;
++        }
++        interpolation = vcr::grid::Interpolation::Linear;
++    }
+     double rotate_angle = parsed["rotate"].as<double>();
+     int flip_axis = parsed["flip"].as<int>();
+     g_flipNormals = parsed["flip-normals"].as<bool>();
+@@ -1246,6 +1495,10 @@ int main(int argc, char *argv[])
+                   source->meta.dtype.c_str());
+         return EXIT_FAILURE;
+     }
++    if (g_canonicalGrid && sourceType.itemsize != 1) {
++        logPrintf(stderr, "Error: --canonical-grid requires uint8 CT data\n");
++        return EXIT_FAILURE;
++    }
+     if (parsed["cuda"].as<bool>()) {
+         try {
+             vc::cuda::enableForTool(parsed["cuda-cache-gb"].as<size_t>() << 30);
+@@ -1403,7 +1656,9 @@ int main(int argc, char *argv[])
+     }
+     if (flip_axis >= 0) logPrintf(stdout, "Flip: %s\n", flip_axis == 0 ? "V" : flip_axis == 1 ? "H" : "Both");
+     if (g_flipNormals) logPrintf(stdout, "Flip normals: on\n");
+-    if (interpolation == vcr::grid::Interpolation::Bicubic)
++    if (g_canonicalGrid)
++        logPrintf(stdout, "Surface interpolation: canonical canvas grid, nearest central normal, truncation\n");
++    else if (interpolation == vcr::grid::Interpolation::Bicubic)
+         logPrintf(stdout, "Surface interpolation: bicubic\n");
+ 
+     if (wantZarr) {
+@@ -1584,6 +1839,25 @@ int main(int argc, char *argv[])
+ 
+         if (wantZarr) {
+             outFilePath = zarrOutputArg;
++            // A partial window must never be reopened as a full, re-centered stack.
++            // Reserve a fresh destination and mark it before creating any chunks.
++            const auto marker = outFilePath / ".vc-slice-window";
++            if (window.depth) {
++                if (!std::filesystem::create_directories(outFilePath)) {
++                    logPrintf(stderr, "Error: --slice-window requires a new destination\n");
++                    return false;
++                }
++                std::ofstream mark(marker);
++                mark << window.depth << " " << window.start << " " << window.stop << "\n";
++                mark.close();
++                if (!mark) {
++                    logPrintf(stderr, "Error: cannot mark slice window\n");
++                    return false;
++                }
++            } else if (std::filesystem::exists(marker)) {
++                logPrintf(stderr, "Error: existing slice window, choose a fresh destination\n");
++                return false;
++            }
+ 
+             if (pre_flag) {
+                 logPrintf(stdout, "[pre] creating zarr + all levels...\n");
+@@ -1598,7 +1872,7 @@ int main(int argc, char *argv[])
+                 if (wantPyramid)
+                     vcr::zarr::createPyramidLevels(outFilePath, outputOptions, kRenderPyramid);
+ 
+-                writeZarrAttrs(outFilePath, vol_path, group_idx, baseZ, slice_step, accum_step,
++                writeZarrAttrs(outFilePath, vol_path, group_idx, baseZ, slice_step, accum_step, window,
+                                accum_type_str, accumOffsets.size(), outXY, baseZ, CH, CW,
+                                render_level_voxel_size, zarr_voxel_unit, tgt_scale);
+                 return true;
+@@ -1689,14 +1963,14 @@ int main(int argc, char *argv[])
+             auto* tifs = tifWriters.empty() ? nullptr : &tifWriters;
+             if (useU16)
+                 renderTiles<uint16_t>(*surf, surface, volume, sourceType,
+-                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step,
++                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step, window,
+                     accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
+                     compositeMethod, rotQuad, flip_axis, cvType,
+                     chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
+                     dsOut.get(), tifs, quickTif, resumeFlag);
+             else
+                 renderTiles<uint8_t>(*surf, surface, volume, sourceType,
+-                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step,
++                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step, window,
+                     accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
+                     compositeMethod, rotQuad, flip_axis, cvType,
+                     chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
+@@ -1726,7 +2000,7 @@ int main(int argc, char *argv[])
+ 
+             // --pre already writes attrs for multi-part; single-part writes here
+             if (numParts <= 1) {
+-                writeZarrAttrs(outFilePath, vol_path, group_idx, baseZ, slice_step, accum_step,
++                writeZarrAttrs(outFilePath, vol_path, group_idx, baseZ, slice_step, accum_step, window,
+                                accum_type_str, accumOffsets.size(), outXY, baseZ, CH, CW,
+                                render_level_voxel_size, zarr_voxel_unit, tgt_scale);
+             }
+diff --git a/volume-cartographer/core/src/GrowPatch.cpp b/volume-cartographer/core/src/GrowPatch.cpp
+index e5cf88d..0de6670 100644
+--- a/volume-cartographer/core/src/GrowPatch.cpp
++++ b/volume-cartographer/core/src/GrowPatch.cpp
+@@ -380,11 +380,88 @@ static bool sampled_at_growth_scale(const cv::Point& cell, int factor)
+     return cell.x % factor == 0 && cell.y % factor == 0;
+ }
+ 
++// The generation the resume import (tracer_body) gives a source vertex, or -1
++// when the import drops it: with rewind_gen set, a vertex without a generation
++// or newer than the rewind is not resumed; without it, both get start_gen.
++static int imported_resume_generation(int gen, bool rewound, int start_gen)
++{
++    if (gen != 0 && gen <= start_gen) return gen;
++    return rewound ? -1 : std::max(1, start_gen);
++}
++
++// The coarse grid samples source vertex (k * factor) as working vertex
++// (k + offset); up-sampling interpolates positions between those samples, which
++// flattens the resumed surface between them and drops a vertex whose coarse
++// cell is incomplete. A resumed vertex instead keeps its own position, moves by
++// the bilinear mean of its corners' solved displacements, and keeps the
++// generation the import gives it. It is not carried if the import drops it
++// (imported_resume_generation) or if the solve removed a corner the import kept.
++// A vertex the rewind dropped is cleared unless this run grew it again.
++static int carry_resumed_vertices(cv::Mat_<cv::Vec3f>& output, cv::Mat_<uint16_t>& generations,
++                                  const cv::Mat_<cv::Vec3f>& coarse, const cv::Mat_<cv::Vec3f>& source,
++                                  const cv::Mat_<uint16_t>& source_generations, bool rewound, int start_gen,
++                                  int factor, const cv::Point& offset)
++{
++    const cv::Rect coarse_bounds(cv::Point{}, coarse.size());
++    const cv::Rect source_bounds(cv::Point{}, source.size());
++    const cv::Rect output_bounds(cv::Point{}, output.size());
++    // As in the import, a surface without a generations channel is generation 1.
++    const auto imported = [&](const cv::Point& at) {
++        if (!vc::geometry::validSurfacePoint(source(at))) return -1;
++        return imported_resume_generation(source_generations.empty() ? 1 : int(source_generations(at)), rewound,
++                                          start_gen);
++    };
++    int carried = 0;
++    for (int sr = 0; sr < source.rows; ++sr)
++        for (int sc = 0; sc < source.cols; ++sc) {
++            const int gen = imported({sc, sr});
++            const cv::Point cell(sc + factor * offset.x, sr + factor * offset.y);
++            if (!output_bounds.contains(cell)) continue;
++            if (gen < 0) {
++                // The rewind dropped this vertex. Up-sampling may have filled its
++                // cell from surviving corners; only growth of this run may keep it.
++                const bool regrown = !generations.empty() && int(generations(cell)) > start_gen;
++                if (rewound && vc::geometry::validSurfacePoint(source(sr, sc)) &&
++                    vc::geometry::validSurfacePoint(output(cell)) && !regrown) {
++                    output(cell) = cv::Vec3f(-1, -1, -1);
++                    if (!generations.empty()) generations(cell) = 0;
++                }
++                continue;
++            }
++            const cv::Vec3f& point = source(sr, sc);
++            const int r0 = sr / factor, c0 = sc / factor;
++            const float fy = float(sr - r0 * factor) / factor, fx = float(sc - c0 * factor) / factor;
++            cv::Vec3f delta(0, 0, 0);
++            float weight = 0.f;
++            bool removed = false;
++            for (int dy = 0; dy < 2 && !removed; ++dy)
++                for (int dx = 0; dx < 2; ++dx) {
++                    const float w = (dy ? fy : 1.f - fy) * (dx ? fx : 1.f - fx);
++                    if (w <= 0.f) continue;
++                    const cv::Point source_corner((c0 + dx) * factor, (r0 + dy) * factor);
++                    const cv::Point corner(c0 + dx + offset.x, r0 + dy + offset.y);
++                    // A corner the import dropped was not removed by the solve.
++                    const bool had = source_bounds.contains(source_corner) && imported(source_corner) >= 0;
++                    const bool has = coarse_bounds.contains(corner) && vc::geometry::validSurfacePoint(coarse(corner));
++                    if (had && !has) { removed = true; break; }
++                    if (had) { delta += w * (coarse(corner) - source(source_corner)); weight += w; }
++                }
++            if (removed) continue;
++            // No corner of the cell was in the coarse grid, so the solve never
++            // saw this vertex: keep it where it is.
++            output(cell) = weight > 0.f ? cv::Vec3f(point + delta / weight) : point;
++            if (!generations.empty()) generations(cell) = uint16_t(gen);
++            ++carried;
++        }
++    return carried;
++}
++
+ static QuadSurface* finish_resume_surface(QuadSurface* working, const cv::Vec2f& scale, int factor,
+                                           const cv::Size& size, const cv::Point& offset,
+                                           const std::vector<GrowthExclusion>& input_exclusions,
+                                           bool corrected, const cv::Mat& repair_cells,
+-                                          const cv::Mat& working_repair_cells)
++                                          const cv::Mat& working_repair_cells,
++                                          QuadSurface* source = nullptr, bool rewound = false, int start_gen = 0)
+ {
+     auto exclusions = input_exclusions;
+     if (factor > 1 && !exclusions.empty()) {
+@@ -406,8 +483,17 @@ static QuadSurface* finish_resume_surface(QuadSurface* working, const cv::Vec2f&
+         }
+     }
+ 
++    const cv::Mat_<cv::Vec3f> coarse_points =
++        (factor > 1 && source) ? working->rawPoints().clone() : cv::Mat_<cv::Vec3f>();
+     auto* output = make_output_scale_surface(working, scale, factor, size);
+     auto& points = *output->rawPointsPtr();
++    if (!coarse_points.empty()) {
++        cv::Mat_<uint16_t> output_generations = output->channel("generations", SURF_CHANNEL_NORESIZE);
++        // Without NORESIZE the channel is on the source grid, as the import reads it.
++        carry_resumed_vertices(points, output_generations, coarse_points, source->rawPoints(),
++                               source->channel("generations"), rewound, start_gen, factor, offset);
++        output->invalidateCache();
++    }
+     const cv::Rect bounds(cv::Point{}, points.size());
+     cv::Mat_<uint8_t> mask(points.size());
+     std::transform(points.begin(), points.end(), mask.begin(),
+@@ -2279,6 +2365,24 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+     // Read the visible frontier before resampling or loading correction support.
+     const int start_gen = resume_surf ? (rewind_gen == -1 ? visible_resume_generation(*resume_surf) : rewind_gen) : 0;
+     const bool relative_growth = resume_surf && params.contains("grow_steps");
++    // Imported vertices are never removed by the bounds trim. Mark each input
++    // cell that the resume imports, by the import's own rule (valid XYZ; with
++    // rewind_gen, generation 1..rewind_gen), before any resampling.
++    const bool bounds_given = params.contains("z_min") || params.contains("z_max") || params.contains("y_min") ||
++                              params.contains("y_max") || params.contains("x_min") || params.contains("x_max");
++    cv::Mat_<uint8_t> input_source_valid;
++    if (resume_surf && bounds_given) {
++        const auto& src = resume_surf->rawPoints();
++        const cv::Mat src_gen = resume_surf->channel("generations", SURF_CHANNEL_NORESIZE);
++        const bool have_gen = src_gen.type() == CV_16UC1 && src_gen.size() == src.size();
++        input_source_valid = cv::Mat_<uint8_t>(src.size(), uint8_t(0));
++        for (int r = 0; r < src.rows; ++r)
++            for (int c = 0; c < src.cols; ++c) {
++                if (src(r, c)[0] == -1.f) continue;
++                const int g = have_gen ? src_gen.at<uint16_t>(r, c) : 1;
++                input_source_valid(r, c) = rewind_gen == -1 || (g >= 1 && g <= rewind_gen);
++            }
++    }
+     cv::Mat repair_cells;
+     cv::Mat working_repair_cells;
+     if (resume_surf && params.value("repair_selected_exclusions", false)) {
+@@ -2293,6 +2397,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+     std::unique_ptr<QuadSurface> growth_scale_resume_surf;
+     cv::Mat growth_scale_allowed_mask;
+     const cv::Mat* effective_allowed_growth_mask = allowed_growth_mask;
++    QuadSurface* const source_resume_surf = resume_surf;
+     if (use_growth_scale) {
+         const cv::Size source_resume_size = resume_surf->rawPoints().size();
+         growth_scale_resume_surf = make_growth_scale_resume_surface(*resume_surf, growth_scale_factor);
+@@ -2581,6 +2686,80 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+     loss_settings.y_max = params.value("y_max", std::numeric_limits<int>::max());
+     loss_settings.x_min = params.value("x_min", -1);
+     loss_settings.x_max = params.value("x_max", std::numeric_limits<int>::max());
++    // The candidate check below tests the mean of a candidate's neighbours; the
++    // solve can then move the candidate past a bound. With bounds set, a candidate
++    // whose solved position is outside them is rejected like a sheet-lock reject.
++    const bool coordinate_bounds = loss_settings.z_min != -1 || loss_settings.y_min != -1 || loss_settings.x_min != -1 ||
++                                   loss_settings.z_max != std::numeric_limits<int>::max() ||
++                                   loss_settings.y_max != std::numeric_limits<int>::max() ||
++                                   loss_settings.x_max != std::numeric_limits<int>::max();
++    // bounds_margin (voxels, default 0 = strict; opt-in, e.g. 40): admission and the solve use
++    // the bounds widened by this margin on every side that has a bound, so growth
++    // can pass through the limit and come back; at the end every vertex created in
++    // this run outside the strict bounds is removed. Vertices of a resumed surface
++    // are never removed.
++    // The margin is clamped to 0..1e6. A lower bound is never widened below 0
++    // (-1 means "no bound") and an upper bound never reaches INT_MAX. ROI-only
++    // inpainting grows nothing, so it keeps the strict bounds.
++    int bounds_margin = 0;
++    if (params.contains("bounds_margin")) {
++        const auto& jm = params.at("bounds_margin");
++        if (!jm.is_number()) throw std::invalid_argument("bounds_margin must be a number");
++        bounds_margin = static_cast<int>(std::clamp(jm.get<double>(), 0.0, 1e6));
++    }
++    if (params.value("inpaint", false)) bounds_margin = 0;
++    const LossSettings strict_bounds = loss_settings;
++    if (coordinate_bounds && bounds_margin > 0) {
++        for (int* lo : {&loss_settings.z_min, &loss_settings.y_min, &loss_settings.x_min})
++            if (*lo > 0) *lo = static_cast<int>(std::max<int64_t>(0, int64_t(*lo) - bounds_margin));
++        for (int* hi : {&loss_settings.z_max, &loss_settings.y_max, &loss_settings.x_max})
++            if (*hi != std::numeric_limits<int>::max())
++                *hi = static_cast<int>(std::min<int64_t>(std::numeric_limits<int>::max() - 1, int64_t(*hi) + bounds_margin));
++    }
++    const auto outside_bounds = [&](const cv::Vec3d& q) {
++        return q[2] < loss_settings.z_min || q[2] > loss_settings.z_max || q[1] < loss_settings.y_min ||
++               q[1] > loss_settings.y_max || q[0] < loss_settings.x_min || q[0] > loss_settings.x_max;
++    };
++    const auto outside_strict_bounds = [&](const cv::Vec3d& q) {
++        return q[2] < strict_bounds.z_min || q[2] > strict_bounds.z_max || q[1] < strict_bounds.y_min ||
++               q[1] > strict_bounds.y_max || q[0] < strict_bounds.x_min || q[0] > strict_bounds.x_max;
++    };
++    // Removes from an output surface every vertex outside the strict bounds that
++    // was not imported (output cell = input cell + input_offset). Used for
++    // snapshots, the final surface and ROI inpainting, after any upsampling.
++    // Area meta is recomputed only when something was removed.
++    const auto trim_output_surface = [&](QuadSurface* out, const cv::Point& input_offset) -> uint64_t {
++        if (!coordinate_bounds || !out) return 0;
++        auto& pts = *out->rawPointsPtr();
++        cv::Mat gen_ch = out->channel("generations", SURF_CHANNEL_NORESIZE);
++        cv::Mat mask_ch = out->channel("mask", SURF_CHANNEL_NORESIZE);
++        uint64_t removed = 0;
++        for (int r = 0; r < pts.rows; ++r)
++            for (int c = 0; c < pts.cols; ++c) {
++                cv::Vec3f& q = pts(r, c);
++                if (!vc::geometry::validSurfacePoint(q) || !outside_strict_bounds(cv::Vec3d(q))) continue;
++                const int ir = r - input_offset.y, ic = c - input_offset.x;
++                if (!input_source_valid.empty() && ir >= 0 && ic >= 0 && ir < input_source_valid.rows &&
++                    ic < input_source_valid.cols && input_source_valid(ir, ic))
++                    continue;
++                if (trace_data.seed_anchor.matches(cv::Vec3d(q).val)) continue;
++                q = cv::Vec3f(-1, -1, -1);
++                if (gen_ch.type() == CV_16UC1 && gen_ch.size() == pts.size()) gen_ch.at<uint16_t>(r, c) = 0;
++                if (mask_ch.type() == CV_8UC1 && mask_ch.size() == pts.size()) mask_ch.at<uint8_t>(r, c) = 0;
++                ++removed;
++            }
++        if (removed) {
++            if (!gen_ch.empty()) out->setChannel("generations", gen_ch);
++            if (!mask_ch.empty()) out->setChannel("mask", mask_ch);
++            const auto& cp = *std::as_const(*out).rawPointsPtr();
++            const double area = vc::geometry::surfaceGridArea(cp.rows, cp.cols,
++                [&](int64_t r, int64_t c) -> const cv::Vec3f& { return cp(int(r), int(c)); },
++                [&](int64_t r, int64_t c) { return vc::geometry::validSurfacePoint(cp(int(r), int(c))); });
++            vc::surface::storeAreaMeta(out->meta, area, static_cast<double>(voxelsize));
++        }
++        return removed;
++    };
++    std::atomic<uint64_t> rejected_outside_bounds{0};
+     const int warmup_until_gen = start_gen + loss_settings.merger_lock.warmup_gens;
+     LossSettings warmup_loss_settings = loss_settings;
+     warmup_loss_settings.merger_lock.enable = false;
+@@ -2905,7 +3084,10 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+             surf,
+             output_surface_scale,
+             use_growth_scale ? growth_scale_factor : 1,
+-            exact_output_size, {}, input_exclusions, corrected_resume, repaired_input_cells, inpaint_repairs);
++            exact_output_size, {}, input_exclusions, corrected_resume, repaired_input_cells, inpaint_repairs,
++            source_resume_surf, rewind_gen != -1, start_gen);
++        if (const uint64_t removed = trim_output_surface(output, {}))
++            std::cout << "removed " << removed << " new vertices outside x/y/z_min..x/y/z_max" << std::endl;
+         if (trace_data.ngv) {
+             // The fill is final: a read that fails while scoring its support
+             // cannot change it. Scoring withholds the flags then (not_scored, as
+@@ -3054,12 +3236,18 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+             surf->meta["grid_offset"] = std::move(off_arr);
+         }
+ 
+-        if (!resume_surf) return surf;
++        if (!resume_surf) {
++            trim_output_surface(surf, {});
++            return surf;
++        }
+ 
+         const cv::Point offset(resume_pad_x - used_area_safe.x, resume_pad_y - used_area_safe.y);
+-        return finish_resume_surface(surf, output_surface_scale, growth_scale_factor,
+-                                     exact_growth_output_size_for_fill(surf), offset,
+-                                     input_exclusions, corrected_resume, repair_cells, working_repair_cells);
++        QuadSurface* out = finish_resume_surface(surf, output_surface_scale, growth_scale_factor,
++                                                 exact_growth_output_size_for_fill(surf), offset,
++                                                 input_exclusions, corrected_resume, repair_cells, working_repair_cells,
++                                                 source_resume_surf, rewind_gen != -1, start_gen);
++        trim_output_surface(out, growth_scale_factor * offset);
++        return out;
+     };
+ 
+     cv::Vec3f vx = {1,0,0};
+@@ -3432,6 +3620,14 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+     };
+     log_seed_anchor("before-initial-optimization");
+     int succ_start = succ;
++    // Vertices present before this run (resume); the final bounds trim keeps them.
++    cv::Mat_<uint8_t> preexisting_vertices;
++    if (resume_surf && coordinate_bounds) {
++        preexisting_vertices = cv::Mat_<uint8_t>(trace_params.dpoints.size(), uint8_t(0));
++        for (int r = 0; r < trace_params.dpoints.rows; ++r)
++            for (int c = 0; c < trace_params.dpoints.cols; ++c)
++                preexisting_vertices(r, c) = trace_params.dpoints(r, c)[0] != -1;
++    }
+ 
+     // Solve the initial optimisation problem, just placing the first four vertices around the seed
+     ceres::Solver::Summary big_summary;
+@@ -3927,7 +4123,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+ 
+                     const bool use_ml = gen_loss.merger_lock.enable;
+                     // Snapshot local patch around p so a rejected candidate leaves neighbors untouched
+-                    const int snap_r = use_ml ? std::max(local_opt_r, 2) : 0;
++                    const bool snapshot = use_ml || coordinate_bounds;
++                    const int snap_r = snapshot ? std::max(local_opt_r, 2) : 0;
+                     const int snap_y0 = std::max(0, p[0] - snap_r);
+                     const int snap_y1 = std::min(trace_params.dpoints.rows - 1, p[0] + snap_r);
+                     const int snap_x0 = std::max(0, p[1] - snap_r);
+@@ -3935,7 +4132,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+                     cv::Rect snap_rect(snap_x0, snap_y0, snap_x1 - snap_x0 + 1, snap_y1 - snap_y0 + 1);
+                     cv::Mat_<cv::Vec3d> saved_dpoints;
+                     cv::Mat_<uint8_t> saved_state;
+-                    if (use_ml) {
++                    if (snapshot) {
+                         saved_dpoints.create(snap_rect.height, snap_rect.width);
+                         saved_state.create(snap_rect.height, snap_rect.width);
+                         for (int sy = snap_y0; sy <= snap_y1; ++sy) {
+@@ -4111,6 +4308,23 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+                         }
+                     }
+ 
++                    if (coordinate_bounds && outside_bounds(trace_params.dpoints(p))) {
++                        for (int sy = snap_y0; sy <= snap_y1; ++sy) {
++                            const int dy = sy - p[0];
++                            for (int sx = snap_x0; sx <= snap_x1; ++sx) {
++                                const int dx = sx - p[1];
++                                if (dy * dy + dx * dx <= snap_r * snap_r) {
++                                    trace_params.dpoints(sy, sx) = saved_dpoints(sy - snap_y0, sx - snap_x0);
++                                    trace_params.state(sy, sx) = saved_state(sy - snap_y0, sx - snap_x0);
++                                }
++                            }
++                        }
++                        trace_params.state(p) = 0;
++                        trace_params.dpoints(p) = cv::Vec3d(-1.0, -1.0, -1.0);
++                        rejected_outside_bounds.fetch_add(1, std::memory_order_relaxed);
++                        continue;
++                    }
++
+                     generations(p) = generation;
+ 
+                     #pragma omp critical
+@@ -4230,6 +4444,22 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+         stop_reason = "fringe_empty";
+ 
+     checkDirectionReads();
++    uint64_t trimmed_outside_bounds = 0;
++    if (coordinate_bounds) {
++        for (int r = 0; r < trace_params.dpoints.rows; ++r)
++            for (int c = 0; c < trace_params.dpoints.cols; ++c) {
++                cv::Vec3d& q = trace_params.dpoints(r, c);
++                // A fixed seed anchor is the caller's own vertex and is kept.
++                if (q[0] == -1 || !outside_strict_bounds(q) ||
++                    (!preexisting_vertices.empty() && preexisting_vertices(r, c)) ||
++                    trace_data.seed_anchor.matches(&q[0]))
++                    continue;
++                q = cv::Vec3d(-1, -1, -1);
++                trace_params.state(r, c) = 0;
++                generations(r, c) = 0;
++                ++trimmed_outside_bounds;
++            }
++    }
+     QuadSurface* surf = create_surface_from_state();
+     timer.reset();
+ 
+@@ -4250,6 +4480,12 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+                   << " rejected_normal_jump=" << ml_rejected_normal_jump.load()
+                   << " rejected_ct_gap=" << ml_rejected_ct_gap.load() << std::endl;
+     }
++    if (rejected_outside_bounds.load())
++        std::cout << "rejected " << rejected_outside_bounds.load()
++                  << " candidates solved outside x/y/z_min..x/y/z_max" << std::endl;
++    if (trimmed_outside_bounds)
++        std::cout << "removed " << trimmed_outside_bounds << " new vertices outside x/y/z_min..x/y/z_max (bounds_margin "
++                  << bounds_margin << ")" << std::endl;
+ 
+     return surf;
+ }
+diff --git a/volume-cartographer/core/test/CMakeLists.txt b/volume-cartographer/core/test/CMakeLists.txt
+index 03b5720..7aef29c 100644
+--- a/volume-cartographer/core/test/CMakeLists.txt
++++ b/volume-cartographer/core/test/CMakeLists.txt
+@@ -609,6 +609,8 @@ vc_add_test(NAME test_growpatch_direction_field
+     LIBS doctest::doctest vc_tracer Qt6::Core
+     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
+ 
++vc_add_test(NAME test_growpatch_coordinate_bounds LIBS doctest::doctest vc_tracer)
++
+ vc_add_test(NAME test_growth_helpers
+     LIBS doctest::doctest vc_tracer
+     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
+@@ -659,3 +661,4 @@ vc_add_test(NAME test_sheet_seed)
+ vc_add_test(NAME test_foldbridge_walk)
+ 
+ vc_add_test(NAME test_merger_sheet_lock LIBS doctest::doctest vc_tracer)
++vc_add_test(NAME test_growth_scale_resume_detail LIBS doctest::doctest vc_core vc_tracer vc_object_store::vc_object_geometry)
+diff --git a/volume-cartographer/core/test/test_growpatch_coordinate_bounds.cpp b/volume-cartographer/core/test/test_growpatch_coordinate_bounds.cpp
+new file mode 100644
+index 0000000..cb3f589
+--- /dev/null
++++ b/volume-cartographer/core/test/test_growpatch_coordinate_bounds.cpp
+@@ -0,0 +1,316 @@
++// GrowPatch's x/y/z_min and x/y/z_max are limits on the traced surface. The
++// candidate check tests the mean of a candidate's neighbours; the solve could
++// then move an accepted vertex past the limit. On a tilted sheet every step
++// toward a z limit climbs, so the last accepted row lands past it.
++// bounds_margin (default 0; every run below sets it, 40 unless stated) widens
++// the limits used while growing; vertices
++// created outside the strict limits are removed when the trace ends.
++
++#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
++#include <doctest/doctest.h>
++
++#include "vc/tracer/Tracer.hpp"
++#include "vc/core/types/Volume.hpp"
++#include "vc/core/util/CudaSampling.hpp"
++#include "vc/core/util/GridStore.hpp"
++#include "vc/core/util/NormalGridVolume.hpp"
++#include "vc/core/util/QuadSurface.hpp"
++#include "vc_reader/array.hpp"
++#include "vc_reader/zarr.hpp"
++
++#include <nlohmann/json.hpp>
++
++#ifdef _OPENMP
++#include <omp.h>
++#endif
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <limits>
++#include <fstream>
++#include <memory>
++#include <random>
++#include <string>
++#include <system_error>
++#include <tuple>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++namespace {
++
++constexpr double kPi = 3.14159265358979323846;
++
++void set_env_var(const char* name, const char* value)
++{
++#ifdef _WIN32
++    _putenv_s(name, value);
++#else
++    setenv(name, value, 1);
++#endif
++}
++
++struct OmpThreadGuard {
++    int prev = 0;
++    explicit OmpThreadGuard(int num_threads)
++    {
++#ifdef _OPENMP
++        prev = omp_get_max_threads();
++        omp_set_num_threads(num_threads);
++#else
++        (void)num_threads;
++#endif
++    }
++    ~OmpThreadGuard()
++    {
++#ifdef _OPENMP
++        if (prev > 0) {
++            omp_set_num_threads(prev);
++        }
++#endif
++    }
++};
++
++struct TempDirGuard {
++    fs::path path;
++    explicit TempDirGuard(const std::string& prefix)
++    {
++        std::mt19937_64 rng(std::random_device{}());
++        path = fs::temp_directory_path() / (prefix + "_" + std::to_string(rng()));
++        fs::create_directories(path);
++    }
++    ~TempDirGuard()
++    {
++        std::error_code ec;
++        fs::remove_all(path, ec);
++    }
++};
++
++std::string pad6_grid(int v)
++{
++    char b[16];
++    std::snprintf(b, sizeof(b), "%06d.grid", v);
++    return std::string(b);
++}
++
++void write_uint8_zarr(const fs::path& zarr_dir, int nz, int ny, int nx, const std::vector<uint8_t>& buf)
++{
++    fs::create_directories(zarr_dir / "0/0/0");
++    {
++        std::ofstream f(zarr_dir / ".zgroup");
++        f << R"({"zarr_format": 2})";
++    }
++    {
++        std::ofstream f(zarr_dir / ".zattrs");
++        f << R"({"multiscales":[{"datasets":[{"path":"0"}]}]})";
++    }
++    {
++        nlohmann::json za = {
++            {"zarr_format", 2},
++            {"shape", {nz, ny, nx}},
++            {"chunks", {nz, ny, nx}},
++            {"dtype", "|u1"},
++            {"compressor", nullptr},
++            {"fill_value", 0},
++            {"order", "C"},
++            {"filters", nullptr},
++            {"dimension_separator", "/"}
++        };
++        std::ofstream f(zarr_dir / "0/.zarray");
++        f << za.dump(2);
++    }
++    std::ofstream f(zarr_dir / "0/0/0/0", std::ios::binary);
++    f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
++}
++
++void write_ng_metadata(const fs::path& ng_dir, int nz, int ny, int nx, double spiral_step)
++{
++    nlohmann::json meta = {
++        {"format", "normal_grids"},
++        {"sparse-volume", 1},
++        {"grid-step", 32},
++        {"spiral-step", spiral_step},
++        {"output-spiral-step", spiral_step},
++        {"volume_shape", {nz, ny, nx}},
++        {"levels", {0}}
++    };
++    std::ofstream f(ng_dir / "metadata.json");
++    f << meta.dump(2);
++}
++
++double tilted_sheet_z(double x)
++{
++    return 96.0 + (x - 128.0) * std::tan(35.0 * kPi / 180.0);
++}
++
++void write_tilted_sheet_dataset(const fs::path& zarr_dir, const fs::path& ng_dir, int nz, int ny, int nx)
++{
++    const double cos_tilt = std::cos(35.0 * kPi / 180.0);
++    const double tan_tilt = std::tan(35.0 * kPi / 180.0);
++    std::vector<uint8_t> buf(static_cast<size_t>(nz) * ny * nx, 35);
++    for (int z = 0; z < nz; ++z) {
++        for (int y = 0; y < ny; ++y) {
++            for (int x = 0; x < nx; ++x) {
++                double d_perp = std::abs(double(z) - tilted_sheet_z(double(x))) * cos_tilt;
++                double val = 35.0;
++                if (d_perp < 2.2) {
++                    val = std::max(val, 155.0 - 30.0 * d_perp);
++                }
++                buf[(static_cast<size_t>(z) * ny + y) * nx + x] =
++                    static_cast<uint8_t>(std::clamp(val, 0.0, 255.0));
++            }
++        }
++    }
++    write_uint8_zarr(zarr_dir, nz, ny, nx, buf);
++
++    fs::create_directories(ng_dir / "xy");
++    fs::create_directories(ng_dir / "xz");
++    fs::create_directories(ng_dir / "yz");
++    write_ng_metadata(ng_dir, nz, ny, nx, 12.0);
++
++    // XZ slices: tilted line z(x)
++    std::vector<cv::Point> xz_line;
++    for (int x = 12; x <= nx - 12; x += 10) {
++        int z = int(std::round(tilted_sheet_z(double(x))));
++        if (z >= 4 && z < nz - 4) {
++            xz_line.emplace_back(x, z);
++        }
++    }
++    for (int y = 0; y < ny; ++y) {
++        vc::core::util::GridStore gs(cv::Rect(0, 0, nx, nz), 32);
++        if (xz_line.size() >= 2) gs.add(xz_line);
++        gs.save((ng_dir / "xz" / pad6_grid(y)).string(), {.verify_reload = false});
++    }
++
++    // YZ slices: horizontal line at z_true(x)
++    for (int x = 0; x < nx; ++x) {
++        vc::core::util::GridStore gs(cv::Rect(0, 0, ny, nz), 32);
++        int z = int(std::round(tilted_sheet_z(double(x))));
++        if (z >= 4 && z < nz - 4) {
++            std::vector<cv::Point> py;
++            for (int y = 12; y <= ny - 12; y += 12) {
++                py.emplace_back(y, z);
++            }
++            if (py.size() >= 2) gs.add(py);
++        }
++        gs.save((ng_dir / "yz" / pad6_grid(x)).string(), {.verify_reload = false});
++    }
++
++    // XY slices: vertical line at x_at_z
++    for (int z = 0; z < nz; ++z) {
++        vc::core::util::GridStore gs(cv::Rect(0, 0, nx, ny), 32);
++        int x_at_z = int(std::round(128.0 + (double(z) - 96.0) / tan_tilt));
++        if (x_at_z >= 12 && x_at_z <= nx - 12) {
++            std::vector<cv::Point> px;
++            for (int y = 12; y <= ny - 12; y += 12) {
++                px.emplace_back(x_at_z, y);
++            }
++            if (px.size() >= 2) gs.add(px);
++        }
++        gs.save((ng_dir / "xy" / pad6_grid(z)).string(), {.verify_reload = false});
++    }
++}
++
++struct Extent {
++    int valid = 0;
++    double zmin = 1e9, zmax = -1e9, xmax = -1e9;
++};
++
++Extent extent(const QuadSurface* surf)
++{
++    Extent e;
++    const auto& pts = *std::as_const(*surf).rawPointsPtr();
++    for (int r = 0; r < pts.rows; ++r)
++        for (int c = 0; c < pts.cols; ++c) {
++            const cv::Vec3f& p = pts(r, c);
++            if (p[0] == -1.f) continue;
++            ++e.valid;
++            e.zmin = std::min(e.zmin, double(p[2]));
++            e.zmax = std::max(e.zmax, double(p[2]));
++            e.xmax = std::max(e.xmax, double(p[0]));
++        }
++    return e;
++}
++
++}  // namespace
++
++TEST_CASE("GrowPatch seed growth keeps every vertex inside z_min/z_max and x_max")
++{
++    OmpThreadGuard omp_guard(1);
++    set_env_var("VC_GROWPATCH_RNG_SEED", "42");
++    TempDirGuard tmp("vc_test_growpatch_bounds");
++
++    const int nz = 192, ny = 256, nx = 256;
++    fs::path zarr_dir = tmp.path / "ct.zarr";
++    fs::path ng_dir = tmp.path / "normal_grids";
++    write_tilted_sheet_dataset(zarr_dir, ng_dir, nz, ny, nx);
++
++    vcr::cache::configureProcessCaches({.memoryBytes = size_t(256ULL * 1024 * 1024)});
++    auto volume = Volume::New(zarr_dir);
++    auto level0 = std::make_shared<vcr::zarr::OpenedArray>(volume->openLevel(0));
++    (void)vc::cuda::toolReader(*level0);
++    vcr::Array& arr = *level0->array;
++
++    auto params = [&](int z_min, int z_max, int x_max, double margin = 40) {
++        return nlohmann::json{{"bounds_margin", margin}, {"normal_grid_path", ng_dir.string()}, {"step_size", 12.0}, {"voxelsize", 9.362},
++                              {"min_area_cm", 0.0}, {"thread_limit", 1}, {"generations", 6},
++                              {"x_min", 16}, {"x_max", x_max}, {"y_min", 16}, {"y_max", 240},
++                              {"z_min", z_min}, {"z_max", z_max}, {"snap_weight", 0.5}, {"normal_weight", 10.0}};
++    };
++
++    // The first run also writes snapshots (snapshot-interval 1); the last
++    // snapshot on disk must hold the same guarantee as the returned surface.
++    const fs::path snap = tmp.path / "snapshot";
++    for (const auto& [z_min, z_max, x_max] : {std::tuple{80, 112, 240}, std::tuple{10, 182, 150}}) {
++        auto p = params(z_min, z_max, x_max);
++        const bool with_snapshot = x_max == 240;
++        if (with_snapshot) p["snapshot-interval"] = 1;
++        std::unique_ptr<QuadSurface> surf(tracer(arr, 1.0f, cv::Vec3f(128.f, 128.f, 96.f), p, 9.362f, nullptr,
++                                                 with_snapshot ? snap : fs::path()));
++        const Extent e = extent(surf.get());
++        MESSAGE("z " << z_min << ".." << z_max << ", x_max " << x_max << ": " << e.valid << " vertices, z "
++                << e.zmin << ".." << e.zmax << ", x max " << e.xmax);
++        CHECK(e.valid >= 20);
++        CHECK(e.zmin >= z_min);
++        CHECK(e.zmax <= z_max);
++        CHECK(e.xmax <= x_max);
++        if (with_snapshot) {
++            REQUIRE(fs::exists(snap / "z.tif"));
++            std::unique_ptr<QuadSurface> saved = load_quad_from_tifxyz(snap);
++            const Extent es = extent(saved.get());
++            MESSAGE("last snapshot: " << es.valid << " vertices, z " << es.zmin << ".." << es.zmax);
++            CHECK(es.valid >= 20);
++            CHECK(es.zmin >= z_min);
++            CHECK(es.zmax <= z_max);
++        }
++    }
++
++    // The seed (z 96) lies below z_min 100: the seed quad and any vertex the
++    // solve moves past a limit are new vertices and must not be in the output.
++    // With bounds_margin 0 nothing can be admitted from there, so the output
++    // may be empty; with bounds_margin 40 the sheet grows into the band.
++    for (const int margin : {40, 0}) {
++        std::unique_ptr<QuadSurface> surf(tracer(arr, 1.0f, cv::Vec3f(128.f, 128.f, 96.f), params(100, 140, 240, margin), 9.362f, nullptr));
++        const Extent e = extent(surf.get());
++        MESSAGE("seed below z_min 100, bounds_margin " << margin << ": " << e.valid << " vertices, z " << e.zmin << ".."
++                << e.zmax);
++        if (margin > 0) CHECK(e.valid >= 10);
++        CHECK(e.zmin >= 100);
++        CHECK(e.zmax <= 140);
++    }
++
++    // A huge bounds_margin is clamped (to 1e6 voxels) instead of overflowing
++    // the widened limits, so growth still runs and the strict limits hold.
++    {
++        std::unique_ptr<QuadSurface> surf(tracer(arr, 1.0f, cv::Vec3f(128.f, 128.f, 96.f),
++                                                 params(80, 112, 240, double(std::numeric_limits<int>::max())), 9.362f, nullptr));
++        const Extent e = extent(surf.get());
++        MESSAGE("bounds_margin INT_MAX: " << e.valid << " vertices, z " << e.zmin << ".." << e.zmax);
++        CHECK(e.valid >= 20);
++        CHECK(e.zmin >= 80);
++        CHECK(e.zmax <= 112);
++    }
++}
+diff --git a/volume-cartographer/core/test/test_growth_scale_resume_detail.cpp b/volume-cartographer/core/test/test_growth_scale_resume_detail.cpp
+new file mode 100644
+index 0000000..b8ac713
+--- /dev/null
++++ b/volume-cartographer/core/test/test_growth_scale_resume_detail.cpp
+@@ -0,0 +1,300 @@
++// Resuming a surface with growth_scale >= 1 must hand back the vertices it was
++// given. The tracer grows on a grid coarsened by 2^growth_scale and scales the
++// result back up; vertices between the coarse lattice points used to be
++// re-interpolated from the coarse corners, which flattens any detail smaller
++// than one coarse cell and drops vertices whose coarse corner is missing.
++#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
++#include <doctest/doctest.h>
++
++#include <vc_reader/zarr.hpp>
++#include <vc_reader/zarr_write.hpp>
++#include <nlohmann/json.hpp>
++#include "vc/core/util/QuadSurface.hpp"
++#include "vc/tracer/Tracer.hpp"
++#include <vc_object_store/Uuid.hpp>
++#include <opencv2/core.hpp>
++
++#include <cmath>
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++namespace {
++
++struct TempDir {
++    fs::path path;
++    TempDir() : path(fs::temp_directory_path() / ("vc_growth_scale_resume_" + vc::objects::util::newUuid()))
++    {
++        fs::create_directories(path);
++    }
++    ~TempDir()
++    {
++        std::error_code ignored;
++        fs::remove_all(path, ignored);
++    }
++};
++
++// A curved 31x30 patch with 20-voxel spacing, detail shorter than a coarse
++// cell, a hole whose edge is off the coarse lattice, and a last row/column
++// that is not a multiple of the coarsening factor.
++cv::Mat_<cv::Vec3f> curvedPatch()
++{
++    cv::Mat_<cv::Vec3f> pts(31, 30, cv::Vec3f(-1.f, -1.f, -1.f));
++    for (int r = 0; r < pts.rows; ++r)
++        for (int c = 0; c < pts.cols; ++c) {
++            if (r >= 13 && r <= 16 && c >= 11 && c <= 13) continue;  // hole
++            const float x = 400.f + 20.f * c + 3.f * std::sin(1.9f * r);
++            const float y = 400.f + 20.f * r + 3.f * std::cos(1.7f * c);
++            const float z = 600.f + 9.f * std::sin(2.3f * c) + 7.f * std::cos(2.9f * r) + 0.02f * (c - 15) * (c - 15);
++            pts(r, c) = {x, y, z};
++        }
++    return pts;
++}
++
++}  // namespace
++
++TEST_CASE("growth_scale resume returns the resumed vertices unchanged")
++{
++    TempDir tmp;
++    const fs::path volumeRoot = tmp.path / "volume.zarr";
++    const vcr::zarr::CreateOptions opts{.shape = {2048, 2048, 2048}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true};
++    vcr::zarr::Writer::create(volumeRoot / "0", opts);
++    std::ofstream(volumeRoot / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", "growth-scale-resume"}, {"name", "growth-scale-resume"},
++                                                              {"format", "zarr"}, {"width", 2048}, {"height", 2048}, {"slices", 2048},
++                                                              {"voxelsize", 1.0}}.dump();
++    vcr::zarr::OpenOptions openOptions;
++    openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
++    auto volume = vcr::zarr::openPyramidLevel(volumeRoot.string(), 0, openOptions);
++
++    const cv::Mat_<cv::Vec3f> original = curvedPatch();
++    cv::Mat_<uint8_t> mask(original.size(), uint8_t(0));
++    cv::Mat_<uint16_t> generations(original.size(), uint16_t(0));
++    int sourceValid = 0;
++    for (int r = 0; r < original.rows; ++r)
++        for (int c = 0; c < original.cols; ++c)
++            if (vc::geometry::validSurfacePoint(original(r, c))) {
++                mask(r, c) = 255;
++                generations(r, c) = 1;
++                ++sourceValid;
++            }
++
++    for (const int level : {1, 2}) {
++        const fs::path dir = tmp.path / ("level" + std::to_string(level));
++        {
++            QuadSurface surf(original, cv::Vec2f(0.05f, 0.05f));
++            surf.setChannel("mask", mask);
++            surf.setChannel("generations", generations);
++            surf.save(dir, true);
++        }
++        auto source = load_quad_from_tifxyz(dir);
++        const nlohmann::json params{{"generations", 1}, {"growth_scale", level}, {"resume_opt", "skip"},
++                                    {"thread_limit", 1}, {"min_area_cm", 0}, {"disable_grid_expansion", true}};
++        std::unique_ptr<QuadSurface> result(tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, source.get()));
++        REQUIRE(result);
++
++        std::vector<int> offset{0, 0};
++        if (result->meta.contains("grid_offset"))
++            offset = result->meta.at("grid_offset").get<std::vector<int>>();
++        const auto& out = *std::as_const(*result).rawPointsPtr();
++
++        int kept = 0, moved = 0;
++        double worst = 0.0;
++        for (int r = 0; r < original.rows; ++r)
++            for (int c = 0; c < original.cols; ++c) {
++                if (!vc::geometry::validSurfacePoint(original(r, c))) continue;
++                const int orow = r + offset[1], ocol = c + offset[0];
++                if (orow < 0 || ocol < 0 || orow >= out.rows || ocol >= out.cols) continue;
++                if (!vc::geometry::validSurfacePoint(out(orow, ocol))) continue;
++                ++kept;
++                const double d = cv::norm(out(orow, ocol) - original(r, c));
++                worst = std::max(worst, d);
++                if (d > 1e-3) ++moved;
++            }
++        MESSAGE("growth_scale " << level << ": kept " << kept << "/" << sourceValid
++                << ", moved " << moved << ", max displacement " << worst << " voxels");
++        CHECK(kept == sourceValid);
++        CHECK(moved == 0);
++    }
++}
++
++TEST_CASE("growth_scale resume does not bring back vertices rewound away")
++{
++    TempDir tmp;
++    const fs::path volumeRoot = tmp.path / "volume.zarr";
++    const vcr::zarr::CreateOptions opts{.shape = {2048, 2048, 2048}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true};
++    vcr::zarr::Writer::create(volumeRoot / "0", opts);
++    std::ofstream(volumeRoot / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", "growth-scale-rewind"}, {"name", "growth-scale-rewind"},
++                                                              {"format", "zarr"}, {"width", 2048}, {"height", 2048}, {"slices", 2048},
++                                                              {"voxelsize", 1.0}}.dump();
++    vcr::zarr::OpenOptions openOptions;
++    openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
++    auto volume = vcr::zarr::openPyramidLevel(volumeRoot.string(), 0, openOptions);
++
++    // Rows from 19 on were added by a second generation; rewinding to
++    // generation 1 must remove them, including the rows between coarse rows.
++    const cv::Mat_<cv::Vec3f> original = curvedPatch();
++    cv::Mat_<uint8_t> mask(original.size(), uint8_t(0));
++    cv::Mat_<uint16_t> generations(original.size(), uint16_t(0));
++    int keptGeneration = 0;
++    for (int r = 0; r < original.rows; ++r)
++        for (int c = 0; c < original.cols; ++c)
++            if (vc::geometry::validSurfacePoint(original(r, c))) {
++                mask(r, c) = 255;
++                generations(r, c) = r >= 19 ? 2 : 1;
++                keptGeneration += r < 19;
++            }
++
++    for (const int level : {1, 2}) {
++        const fs::path dir = tmp.path / ("level" + std::to_string(level));
++        {
++            QuadSurface surf(original, cv::Vec2f(0.05f, 0.05f));
++            surf.setChannel("mask", mask);
++            surf.setChannel("generations", generations);
++            surf.save(dir, true);
++        }
++        auto source = load_quad_from_tifxyz(dir);
++        const nlohmann::json params{{"generations", 1}, {"growth_scale", level}, {"resume_opt", "skip"}, {"rewind_gen", 1},
++                                    {"thread_limit", 1}, {"min_area_cm", 0}, {"disable_grid_expansion", true}};
++        std::unique_ptr<QuadSurface> result(tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, source.get()));
++        REQUIRE(result);
++        std::vector<int> offset{0, 0};
++        if (result->meta.contains("grid_offset"))
++            offset = result->meta.at("grid_offset").get<std::vector<int>>();
++        const auto& out = *std::as_const(*result).rawPointsPtr();
++        int kept = 0, resurrected = 0;
++        for (int r = 0; r < original.rows; ++r)
++            for (int c = 0; c < original.cols; ++c) {
++                if (!vc::geometry::validSurfacePoint(original(r, c))) continue;
++                const int orow = r + offset[1], ocol = c + offset[0];
++                const bool present = orow >= 0 && ocol >= 0 && orow < out.rows && ocol < out.cols &&
++                                     vc::geometry::validSurfacePoint(out(orow, ocol));
++                if (r >= 19) resurrected += present;
++                else kept += present && cv::norm(out(orow, ocol) - original(r, c)) <= 1e-3;
++            }
++        MESSAGE("growth_scale " << level << " rewind: kept " << kept << "/" << keptGeneration
++                << ", rewound vertices present " << resurrected);
++        CHECK(resurrected == 0);
++        CHECK(kept == keptGeneration);
++    }
++}
++
++namespace {
++
++struct ResumeRun {
++    std::unique_ptr<QuadSurface> result;
++    std::vector<int> offset{0, 0};
++};
++
++// Saves `original` with `generations` (if given) and resumes it once at `level`.
++ResumeRun resumeOnce(const fs::path& dir, vcr::Array& volume, const cv::Mat_<cv::Vec3f>& original,
++                     const cv::Mat_<uint16_t>& generations, int level, int rewind)
++{
++    cv::Mat_<uint8_t> mask(original.size(), uint8_t(0));
++    for (int r = 0; r < original.rows; ++r)
++        for (int c = 0; c < original.cols; ++c)
++            if (vc::geometry::validSurfacePoint(original(r, c))) mask(r, c) = 255;
++    {
++        QuadSurface surf(original, cv::Vec2f(0.05f, 0.05f));
++        surf.setChannel("mask", mask);
++        if (!generations.empty()) surf.setChannel("generations", generations);
++        surf.save(dir, true);
++    }
++    auto source = load_quad_from_tifxyz(dir);
++    nlohmann::json params{{"generations", 1}, {"growth_scale", level}, {"resume_opt", "skip"},
++                          {"thread_limit", 1}, {"min_area_cm", 0}, {"disable_grid_expansion", true}};
++    if (rewind >= 0) params["rewind_gen"] = rewind;
++    ResumeRun run;
++    run.result.reset(tracer(volume, 1.f, {64, 64, 64}, params, 1.f, source.get()));
++    if (run.result && run.result->meta.contains("grid_offset"))
++        run.offset = run.result->meta.at("grid_offset").get<std::vector<int>>();
++    return run;
++}
++
++}  // namespace
++
++TEST_CASE("growth_scale resume with rewind_gen drops generation-0 vertices like the import does")
++{
++    TempDir tmp;
++    const fs::path volumeRoot = tmp.path / "volume.zarr";
++    const vcr::zarr::CreateOptions opts{.shape = {2048, 2048, 2048}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true};
++    vcr::zarr::Writer::create(volumeRoot / "0", opts);
++    std::ofstream(volumeRoot / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", "growth-scale-gen0"}, {"name", "growth-scale-gen0"},
++                                                              {"format", "zarr"}, {"width", 2048}, {"height", 2048}, {"slices", 2048},
++                                                              {"voxelsize", 1.0}}.dump();
++    vcr::zarr::OpenOptions openOptions;
++    openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
++    auto volume = vcr::zarr::openPyramidLevel(volumeRoot.string(), 0, openOptions);
++
++    // With rewind_gen set, the import skips valid vertices whose generation is 0
++    // (rows 25+ and one interior vertex) as well as those newer than the rewind (rows 19-24).
++    const cv::Mat_<cv::Vec3f> original = curvedPatch();
++    cv::Mat_<uint16_t> generations(original.size(), uint16_t(0));
++    for (int r = 0; r < original.rows; ++r)
++        for (int c = 0; c < original.cols; ++c)
++            if (vc::geometry::validSurfacePoint(original(r, c))) generations(r, c) = r < 19 ? 1 : (r < 25 ? 2 : 0);
++    // One generation-0 vertex inside the kept rows, between coarse samples.
++    REQUIRE(vc::geometry::validSurfacePoint(original(5, 5)));
++    generations(5, 5) = 0;
++    for (const int level : {1, 2}) {
++        auto run = resumeOnce(tmp.path / ("level" + std::to_string(level)), *volume.array, original, generations, level, 1);
++        REQUIRE(run.result);
++        const auto& out = *std::as_const(*run.result).rawPointsPtr();
++        int zeroBack = 0, newerBack = 0;
++        for (int r = 0; r < original.rows; ++r)
++            for (int c = 0; c < original.cols; ++c) {
++                if (!vc::geometry::validSurfacePoint(original(r, c)) || generations(r, c) == 1) continue;
++                const int orow = r + run.offset[1], ocol = c + run.offset[0];
++                const bool present = orow >= 0 && ocol >= 0 && orow < out.rows && ocol < out.cols &&
++                                     vc::geometry::validSurfacePoint(out(orow, ocol));
++                (generations(r, c) == 0 ? zeroBack : newerBack) += present;
++            }
++        MESSAGE("growth_scale " << level << " rewind: generation-0 vertices present " << zeroBack
++                << ", newer vertices present " << newerBack);
++        CHECK(zeroBack == 0);
++        CHECK(newerBack == 0);
++    }
++}
++
++TEST_CASE("growth_scale resume keeps each resumed vertex's own generation")
++{
++    TempDir tmp;
++    const fs::path volumeRoot = tmp.path / "volume.zarr";
++    const vcr::zarr::CreateOptions opts{.shape = {2048, 2048, 2048}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true};
++    vcr::zarr::Writer::create(volumeRoot / "0", opts);
++    std::ofstream(volumeRoot / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", "growth-scale-gens"}, {"name", "growth-scale-gens"},
++                                                              {"format", "zarr"}, {"width", 2048}, {"height", 2048}, {"slices", 2048},
++                                                              {"voxelsize", 1.0}}.dump();
++    vcr::zarr::OpenOptions openOptions;
++    openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
++    auto volume = vcr::zarr::openPyramidLevel(volumeRoot.string(), 0, openOptions);
++
++    // Generations change every few rows and columns, off the coarse lattice.
++    const cv::Mat_<cv::Vec3f> original = curvedPatch();
++    cv::Mat_<uint16_t> generations(original.size(), uint16_t(0));
++    for (int r = 0; r < original.rows; ++r)
++        for (int c = 0; c < original.cols; ++c)
++            if (vc::geometry::validSurfacePoint(original(r, c))) generations(r, c) = uint16_t(1 + (r / 3 + c / 5) % 4);
++    for (const int level : {1, 2}) {
++        auto run = resumeOnce(tmp.path / ("level" + std::to_string(level)), *volume.array, original, generations, level, -1);
++        REQUIRE(run.result);
++        const auto& out = *std::as_const(*run.result).rawPointsPtr();
++        const cv::Mat_<uint16_t> outGen = run.result->channel("generations", SURF_CHANNEL_NORESIZE);
++        REQUIRE(outGen.size() == out.size());
++        int checked = 0, wrong = 0;
++        for (int r = 0; r < original.rows; ++r)
++            for (int c = 0; c < original.cols; ++c) {
++                if (!vc::geometry::validSurfacePoint(original(r, c))) continue;
++                const int orow = r + run.offset[1], ocol = c + run.offset[0];
++                if (orow < 0 || ocol < 0 || orow >= out.rows || ocol >= out.cols) continue;
++                if (!vc::geometry::validSurfacePoint(out(orow, ocol))) continue;
++                ++checked;
++                wrong += outGen(orow, ocol) != generations(r, c);
++            }
++        MESSAGE("growth_scale " << level << ": " << wrong << " of " << checked << " resumed vertices changed generation");
++        CHECK(checked > 0);
++        CHECK(wrong == 0);
++    }
++}
+diff --git a/volume-cartographer/docs/grow_patch_point_corrections.md b/volume-cartographer/docs/grow_patch_point_corrections.md
+index 1008c31..dff49e1 100644
+--- a/volume-cartographer/docs/grow_patch_point_corrections.md
++++ b/volume-cartographer/docs/grow_patch_point_corrections.md
+@@ -34,6 +34,7 @@ When a correction solves a position at a masked vertex, the saved surface keeps
+ 
+ ### config json for vc_grow_seg_from_seed
+ - z_min,z_max - limits z range -> useful to solve a long spiral, can be quite thin (just a few quads)
++- bounds_margin - voxels (default 0 = strict, opt-in e.g. 40, clamped to 0..1e6) by which x/y/z_min/max are widened while growing; vertices outside the strict limits are removed from every snapshot and output surface, except vertices imported from a resumed surface; ROI inpainting uses 0
+ - "snapshot-interval" - in tifxyz mode (`--target-dir`) saves snapshot_gen_XXX snapshots at the specified interval; store mode writes no snapshots
+ 
+ ### vc_grow_seg_from_seed
